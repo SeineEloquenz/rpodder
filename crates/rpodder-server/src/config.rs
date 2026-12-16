@@ -89,6 +89,77 @@ pub struct AppConfig {
     /// Metrics server bind port (default: 9091)
     #[serde(default = "default_metrics_port")]
     pub metrics_port: u16,
+
+    // --- Audio analysis (recurring jingles and ads) ---
+    /// Instance switch for audio analysis (default: true). Without the
+    /// `audio-analysis` Cargo feature it is always off.
+    #[serde(default = "default_true")]
+    pub audio_analysis_enabled: bool,
+    /// Concurrent downloads and decodes, 1..=8 (default: 1).
+    #[serde(default = "default_analysis_workers")]
+    pub analysis_workers: usize,
+    /// Newest analysable episodes queued when a podcast enters analysis (default: 10).
+    #[serde(default = "default_analysis_backfill_episodes")]
+    pub analysis_backfill_episodes: u32,
+    /// Fingerprints kept per podcast, at least 3 (default: 20).
+    #[serde(default = "default_analysis_episodes_per_podcast")]
+    pub analysis_episodes_per_podcast: u32,
+    /// Daily download cap in MB, per UTC day; 0 or -1 = no cap (default: -1).
+    #[serde(default = "default_analysis_daily_mb")]
+    pub analysis_daily_mb: i64,
+    /// Per-transfer rate limit in KB/s; 0 = no limit (default: 2048).
+    #[serde(default = "default_analysis_max_rate_kb")]
+    pub analysis_max_rate_kb: u64,
+    /// Downloads larger than this many MB are aborted (default: 512).
+    #[serde(default = "default_analysis_max_episode_mb")]
+    pub analysis_max_episode_mb: u64,
+    /// Background analysis starts 10 s plus a random 0..=N minutes after
+    /// startup (default: 60). The episode being played is analysed at once.
+    #[serde(default = "default_analysis_start_delay_max_minutes")]
+    pub analysis_start_delay_max_minutes: u64,
+    /// Daily download cap per user in MB, for analyses that user requested
+    /// (UTC day, counted in memory); 0 or -1 = no cap (default: -1).
+    #[serde(default = "default_analysis_user_daily_mb")]
+    pub analysis_user_daily_mb: i64,
+
+    // --- Episode cache (docs/specs/episode-cache.md) ---
+    /// `off`, `disk` or `s3` (default: off).
+    #[serde(default = "default_cache_backend")]
+    pub cache_backend: String,
+    /// Disk files under `episodes/`; downloads in progress under `tmp/`.
+    #[serde(default = "default_cache_dir")]
+    pub cache_dir: String,
+    /// Path-style S3 endpoint, e.g. `https://s3.example.com`.
+    #[serde(default)]
+    pub cache_s3_endpoint: String,
+    #[serde(default)]
+    pub cache_s3_bucket: String,
+    /// SigV4 region (default: us-east-1).
+    #[serde(default = "default_cache_s3_region")]
+    pub cache_s3_region: String,
+    /// Never logged, never returned by any API.
+    #[serde(default)]
+    pub cache_s3_access_key: String,
+    /// Never logged, never returned by any API.
+    #[serde(default)]
+    pub cache_s3_secret_key: String,
+    /// Delete an entry unused for this many days, 1..=365 (default: 30).
+    /// Overridable from the admin page.
+    #[serde(default = "default_cache_retention_days")]
+    pub cache_retention_days: u64,
+    /// Total size cap in GiB, 1..=100000 (default: 20). Overridable from
+    /// the admin page.
+    #[serde(default = "default_cache_max_gb")]
+    pub cache_max_gb: u64,
+    /// Disk backend: keep at least this many GiB free; 0 = off (default: 2).
+    /// Overridable from the admin page.
+    #[serde(default = "default_cache_low_space_gb")]
+    pub cache_low_space_gb: u64,
+    /// Instance switch for the episode cache (default: true). Off: nothing is
+    /// read from or stored in the cache, and eviction drains it. Overridable
+    /// from Settings → Server.
+    #[serde(default = "default_true")]
+    pub cache_enabled: bool,
 }
 
 fn default_database_url() -> String {
@@ -120,6 +191,48 @@ fn default_session_duration_days() -> u32 {
 }
 fn default_metrics_port() -> u16 {
     9091
+}
+fn default_analysis_workers() -> usize {
+    1
+}
+fn default_analysis_backfill_episodes() -> u32 {
+    10
+}
+fn default_analysis_episodes_per_podcast() -> u32 {
+    20
+}
+fn default_analysis_daily_mb() -> i64 {
+    -1
+}
+fn default_analysis_max_rate_kb() -> u64 {
+    2048
+}
+fn default_analysis_max_episode_mb() -> u64 {
+    512
+}
+fn default_analysis_start_delay_max_minutes() -> u64 {
+    60
+}
+fn default_analysis_user_daily_mb() -> i64 {
+    -1
+}
+fn default_cache_backend() -> String {
+    "off".into()
+}
+fn default_cache_dir() -> String {
+    "./data/cache".into()
+}
+fn default_cache_s3_region() -> String {
+    "us-east-1".into()
+}
+fn default_cache_retention_days() -> u64 {
+    30
+}
+fn default_cache_max_gb() -> u64 {
+    20
+}
+fn default_cache_low_space_gb() -> u64 {
+    2
 }
 
 impl AppConfig {

@@ -15,8 +15,8 @@ rpodder speaks only the gpodder.net API, so:
 Decisions (conversation, 2026-11-23):
 
 - D1 Implement the four gpoddersync endpoints AntennaPod and Podcini call, on top of the existing subscription and episode-action logic. No new sync semantics.
-- D2 Add app passwords: per-client credentials, accepted wherever HTTP Basic is accepted except credential and admin management, listed and revocable in Settings, and creatable by hand (so gpodder.net clients of SSO users get a credential that isn't the account password).
-- D3 App passwords survive the owner changing their own password, as in Nextcloud; the change still logs out every other session, those created from app passwords included, and clients log in again with their app password. Recovery revokes them: completing a password reset (`confirm_password_reset`) and an admin setting the password (`admin_set_password`) delete all of the user's app passwords, their sessions and their approved login flows. Deactivation blocks them while it lasts. Each can be revoked in Settings.
+- D2 Add app passwords: per-client credentials, accepted wherever HTTP Basic is accepted except credential and admin management, listed and revocable on the Account page, and creatable by hand (so gpodder.net clients of SSO users get a credential that isn't the account password).
+- D3 App passwords survive the owner changing their own password, as in Nextcloud; the change still logs out every other session, those created from app passwords included, and clients log in again with their app password. Recovery revokes them: completing a password reset (`confirm_password_reset`) and an admin setting the password (`admin_set_password`) delete all of the user's app passwords, their sessions and their approved login flows. Deactivation blocks them while it lasts. Each can be revoked on the Account page.
 - D4 gpoddersync has no devices, so every gpoddersync client of a user shares one rpodder device, uid `gpoddersync`, caption `Nextcloud sync`. It can join a sync group like any device.
 - D5 An app password can't create more credentials: callers authenticated by an app password, or by a session created from one, are refused on app-password management, login-flow lookup and answers, password change and `/api/admin/*`. Creating an app password by hand requires the current password, or an SSO session, exactly like `change_password`.
 
@@ -26,7 +26,7 @@ In:
 
 1. `POST /index.php/login/v2` and `POST /index.php/login/v2/poll` (public).
 2. Browser page `/login/flow#<login token>` where a signed-in user grants or denies access.
-3. App passwords: table, repo trait, HTTP Basic support, auth-method tracking, `/api/2/me/app-passwords` endpoints, Settings section, revocation on recovery.
+3. App passwords: table, repo trait, HTTP Basic support, auth-method tracking, `/api/2/me/app-passwords` endpoints, Account page section, revocation on recovery.
 4. `GET /index.php/apps/gpoddersync/subscriptions`, `POST …/subscription_change/create`, `GET …/episode_action`, `POST …/episode_action/create` (authenticated).
 5. Returning to the flow page after a login (password, SSO, or after the session expired), without the token ever entering a URL the server sees.
 6. Unit, router, repo and Docker E2E tests; API, client, admin and architecture docs.
@@ -42,7 +42,7 @@ Out:
 
 ## Surfaces touched
 
-- `migrations/postgresql/006_app_passwords.{up,down}.sql`, `migrations/sqlite/006_app_passwords.{up,down}.sql`, and the `MIGRATIONS` list in `crates/rpodder-db/src/lib.rs`.
+- `migrations/postgresql/018_app_passwords.{up,down}.sql`, `migrations/sqlite/018_app_passwords.{up,down}.sql`, and the `MIGRATIONS` list in `crates/rpodder-db/src/lib.rs`.
 - `crates/rpodder-core/src/types.rs` (`AppPassword`, `LoginFlow`), `crates/rpodder-core/src/repo.rs` (`AppPasswordRepo`).
 - `crates/rpodder-db/src/postgres.rs`, `crates/rpodder-db/src/sqlite.rs` (impl + SQLite repo tests).
 - `crates/rpodder-server/src/middleware/auth.rs`: `AuthMethod`, `AuthVia`, app passwords in Basic, app-session validation, `hash_token`, `APP_SESSION_PREFIX`, admin layer refuses app methods.
@@ -57,7 +57,7 @@ Out:
 
 ## Interfaces
 
-### Schema (`006_app_passwords`)
+### Schema (`018_app_passwords`)
 
 SQLite:
 
@@ -310,7 +310,7 @@ export async function answerLoginFlow(token: string, approve: boolean):
   - Buttons **Grant access** / **Deny**. Results: `ok` → "Access granted. You can go back to the app." or "Access denied."; `taken` → "This request was already answered."; `gone` → expired text; `unauthenticated` / `forbidden` → as above; `error` → "Something went wrong. Try again."
 - `AuthFrame` like `/login`; loading in `$effect` with a `browser` guard. `/login/flow` joins the layout's `authPage` list so it renders without the app shell.
 
-`/settings`, new section **App passwords** next to the password section:
+`/account`, new section **App passwords** next to the password section:
 
 - `getAppPasswords()` returns `'forbidden'` → the section shows "Sign in with your password to manage app passwords." It is checked before the page's existing `isAuthError` handling, which would otherwise treat the 403 as an expired session.
 - List: name, created, last used ("never"), **Revoke** with `confirm()`.
@@ -326,7 +326,7 @@ Proxies: `web/vite.config.ts` and `web/nginx.conf` forward `/index.php` (and ngi
 3. Browser: `/login/flow#…` stores the return target → not signed in → `/login` → password or SSO → back on `/login/flow` → reads the warning → **Grant access**.
 4. App's next poll gets `200` with the app password and stores `server`, `loginName`, `appPassword`.
 5. App syncs through `/index.php/apps/gpoddersync/*` with Basic `loginName:appPassword`.
-6. Settings → App passwords lists the app's User-Agent with "last used". Revoke → the next sync gets `401`, which AntennaPod reports as a sync error ("Response code: 401"); the user logs in again from the sync settings.
+6. Account → App passwords lists the app's User-Agent with "last used". Revoke → the next sync gets `401`, which AntennaPod reports as a sync error ("Response code: 401"); the user logs in again from the sync settings.
 
 ## Auth & ownership
 
@@ -345,7 +345,7 @@ No existing route changes shape. Basic Auth gains the app-password branch; sessi
 
 ## Data & migrations
 
-One migration pair, `006_app_passwords`, idempotent (`IF NOT EXISTS`), added to `MIGRATIONS`. No backfill. UUID v7 ids. Expired flows are deleted on each flow start; no background task.
+One migration pair, `018_app_passwords`, idempotent (`IF NOT EXISTS`), added to `MIGRATIONS`. No backfill. UUID v7 ids. Expired flows are deleted on each flow start; no background task.
 
 ## Privacy
 
@@ -364,7 +364,7 @@ Nothing reaches the directory. Tokens never appear in URLs the server sees (frag
 | Grant page reloaded after the app received its password | "Access granted" (the redeemed flow stays until it expires) |
 | Link opened after expiry | Expired message |
 | Cookie expired while on the flow page | `/login?expired=1`, then back to the flow page |
-| Browser signed in with an app password | Flow page and Settings explain that the account password or SSO is needed |
+| Browser signed in with an app password | Flow page and Account page explain that the account password or SSO is needed |
 | Flow flood | Oldest pending flows dropped, warning logged, new flows still work |
 | Account deactivated before redeem | Poll `404`, nothing created |
 | App password revoked (also racing a `login.json`) | Its sessions deleted or rejected; `401` on the next request |

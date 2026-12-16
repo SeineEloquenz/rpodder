@@ -2,6 +2,7 @@ use axum::{Json, extract::State, http::StatusCode, response::IntoResponse};
 use serde::Serialize;
 
 use crate::state::AppState;
+use rpodder_core::repo::{AnalysisRepo, SegmentRepo};
 use rpodder_db::Db;
 
 #[derive(Serialize)]
@@ -209,6 +210,23 @@ pub async fn metrics(State(state): State<AppState>) -> Result<String, StatusCode
     out.push_str("# TYPE rpodder_available_cpus gauge\n");
     out.push_str(&format!("rpodder_available_cpus {num_cpus}\n"));
 
+    // --- Audio analysis ---
+    if crate::analysis::enabled(&state.config) {
+        let today = chrono::Utc::now().date_naive();
+        let (stats, reports) = match &*state.db {
+            Db::Postgres(pool) => {
+                let repo = rpodder_db::postgres::PgRepo::new(pool.clone());
+                analysis_gauges(&repo, today).await
+            }
+            Db::Sqlite(pool) => {
+                let repo = rpodder_db::sqlite::SqliteRepo::new(pool.clone());
+                analysis_gauges(&repo, today).await
+            }
+        }
+        .map_err(|_| StatusCode::INTERNAL_SERVER_ERROR)?;
+        crate::analysis::metrics::render(&mut out, &stats, reports);
+    }
+
     // DB pool metrics
     match &*state.db {
         Db::Postgres(pool) => {
@@ -229,5 +247,19 @@ pub async fn metrics(State(state): State<AppState>) -> Result<String, StatusCode
         }
     }
 
+    // --- Feature states (the Status page's lamps) ---
+    let features = crate::features::snapshot(&state, chrono::Utc::now()).await;
+    out.push_str(&crate::features::render_metric(&features));
+
     Ok(out)
+}
+
+/// Job and segment counts, and the number of segment reports.
+async fn analysis_gauges<R: AnalysisRepo + SegmentRepo>(
+    repo: &R,
+    today: chrono::NaiveDate,
+) -> rpodder_core::repo::Result<(rpodder_core::types::AnalysisStats, i64)> {
+    let stats = AnalysisRepo::stats(repo, today, 0).await?;
+    let reports = SegmentRepo::report_count(repo).await?;
+    Ok((stats, reports))
 }

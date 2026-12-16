@@ -77,17 +77,21 @@ nav:
     - Sync Groups: user-guide/sync-groups.md
     - Subscriptions: user-guide/subscriptions.md
   - Admin Guide:
+    - Server Status: admin-guide/server-status.md
     - User Management: admin-guide/user-management.md
     - SSO / OAuth2: admin-guide/sso.md
     - Password Management: admin-guide/passwords.md
     - External Search: admin-guide/external-search.md
     - Feed Management: admin-guide/feeds.md
+    - Audio Analysis: admin-guide/audio-analysis.md
+    - Episode Cache: admin-guide/episode-cache.md
   - API Reference:
     - Overview: api/overview.md
     - Authentication: api/auth.md
     - Subscriptions: api/subscriptions.md
     - Episodes: api/episodes.md
     - Devices: api/devices.md
+    - Settings: api/settings.md
     - Directory & Search: api/directory.md
     - Nextcloud: api/nextcloud.md
     - Admin API: api/admin.md

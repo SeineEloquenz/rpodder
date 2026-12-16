@@ -5,6 +5,7 @@ use sqlx::PgPool;
 use uuid::Uuid;
 
 use rpodder_core::error::AppError;
+use rpodder_core::listening::{self, ListeningData, PodcastRef, SkipRow, Stretch};
 use rpodder_core::repo::{self, Result};
 use rpodder_core::types::*;
 
@@ -19,7 +20,7 @@ impl PgRepo {
     }
 }
 
-fn db_err(e: sqlx::Error) -> AppError {
+pub(crate) fn db_err(e: sqlx::Error) -> AppError {
     AppError::Internal(e.to_string())
 }
 
@@ -172,6 +173,39 @@ impl repo::UserRepo for PgRepo {
         .await
         .map_err(db_err)?;
         Ok(row.map(Into::into))
+    }
+
+    async fn find_by_sso_subject(&self, subject: &str) -> Result<Option<User>> {
+        let row: Option<UserRow> = sqlx::query_as(
+            "SELECT id, username, password_hash, email, is_active, is_admin, created_at
+             FROM users WHERE sso_subject = $1",
+        )
+        .bind(subject)
+        .fetch_optional(&self.pool)
+        .await
+        .map_err(db_err)?;
+        Ok(row.map(Into::into))
+    }
+
+    async fn sso_grace_open(&self, user_id: Uuid) -> Result<bool> {
+        let found: Option<(i32,)> =
+            sqlx::query_as("SELECT 1 FROM users WHERE id = $1 AND sso_grace_until > NOW()")
+                .bind(user_id)
+                .fetch_optional(&self.pool)
+                .await
+                .map_err(db_err)?;
+        Ok(found.is_some())
+    }
+
+    async fn link_sso_subject(&self, user_id: Uuid, subject: &str) -> Result<bool> {
+        let result =
+            sqlx::query("UPDATE users SET sso_subject = $1 WHERE id = $2 AND sso_subject IS NULL")
+                .bind(subject)
+                .bind(user_id)
+                .execute(&self.pool)
+                .await
+                .map_err(db_err)?;
+        Ok(result.rows_affected() == 1)
     }
 }
 
@@ -791,6 +825,18 @@ impl repo::SubscriptionRepo for PgRepo {
         Ok(rows.into_iter().map(Into::into).collect())
     }
 
+    async fn is_subscribed(&self, user_id: Uuid, podcast_id: Uuid) -> Result<bool> {
+        let (subscribed,): (bool,) = sqlx::query_as(
+            "SELECT EXISTS (SELECT 1 FROM subscriptions WHERE user_id = $1 AND podcast_id = $2)",
+        )
+        .bind(user_id)
+        .bind(podcast_id)
+        .fetch_one(&self.pool)
+        .await
+        .map_err(db_err)?;
+        Ok(subscribed)
+    }
+
     async fn migrate_podcast(&self, from_podcast_id: Uuid, to_podcast_id: Uuid) -> Result<()> {
         sqlx::query("UPDATE subscriptions SET podcast_id = $2 WHERE podcast_id = $1")
             .bind(from_podcast_id)
@@ -813,7 +859,7 @@ impl repo::SubscriptionRepo for PgRepo {
 // ---------------------------------------------------------------------------
 
 #[derive(sqlx::FromRow)]
-struct EpisodeRow {
+pub(crate) struct EpisodeRow {
     id: Uuid,
     podcast_id: Uuid,
     guid: Option<String>,
@@ -981,7 +1027,7 @@ impl repo::EpisodeRepo for PgRepo {
             "SELECT id, podcast_id, guid, title, description, link,
                     released, duration, filesize, mimetype, content_hash, created_at, updated_at
              FROM episodes WHERE podcast_id = $1
-             ORDER BY released DESC NULLS LAST
+             ORDER BY released DESC NULLS LAST, created_at DESC, id DESC
              LIMIT $2 OFFSET $3",
         )
         .bind(podcast_id)
@@ -1035,6 +1081,24 @@ impl repo::EpisodeRepo for PgRepo {
         .await
         .map_err(db_err)?;
         Ok(())
+    }
+
+    async fn find_by_url(&self, podcast_id: Uuid, url: &str) -> Result<Option<Episode>> {
+        let row: Option<EpisodeRow> = sqlx::query_as(
+            "SELECT e.id, e.podcast_id, e.guid, e.title, e.description, e.link,
+                    e.released, e.duration, e.filesize, e.mimetype, e.content_hash,
+                    e.created_at, e.updated_at
+             FROM episodes e
+             JOIN episode_urls eu ON eu.episode_id = e.id
+             WHERE e.podcast_id = $1 AND eu.url = $2
+             LIMIT 1",
+        )
+        .bind(podcast_id)
+        .bind(url)
+        .fetch_optional(&self.pool)
+        .await
+        .map_err(db_err)?;
+        Ok(row.map(Into::into))
     }
 }
 
@@ -2170,5 +2234,136 @@ impl repo::AppPasswordRepo for PgRepo {
         }
         tx.commit().await.map_err(db_err)?;
         Ok(Some(user_id))
+    }
+}
+
+impl repo::ListeningRepo for PgRepo {
+    async fn add_skips(
+        &self,
+        user_id: Uuid,
+        podcast_id: Uuid,
+        day: chrono::NaiveDate,
+        skips: &[(SegmentKind, i64)],
+    ) -> Result<()> {
+        let mut tx = self.pool.begin().await.map_err(db_err)?;
+        for (kind, seconds) in skips {
+            sqlx::query(
+                "INSERT INTO listening_skips (user_id, podcast_id, day, kind, seconds, skips)
+                 VALUES ($1, $2, $3, $4, $5, 1)
+                 ON CONFLICT (user_id, podcast_id, day, kind) DO UPDATE
+                 SET seconds = listening_skips.seconds + excluded.seconds,
+                     skips = listening_skips.skips + 1",
+            )
+            .bind(user_id)
+            .bind(podcast_id)
+            .bind(day)
+            .bind(kind.as_str())
+            .bind(seconds)
+            .execute(&mut *tx)
+            .await
+            .map_err(db_err)?;
+        }
+        tx.commit().await.map_err(db_err)
+    }
+
+    async fn listening_data(
+        &self,
+        user_id: Uuid,
+        from: Option<chrono::NaiveDate>,
+    ) -> Result<ListeningData> {
+        let stretch_rows: Vec<PgStretchRow> = sqlx::query_as(
+            "SELECT p.id AS podcast_id, p.title, ea.episode_id, MIN(ea.timestamp) AS first_at,
+                    ea.started, MAX(ea.position) AS position, MAX(ea.total) AS total,
+                    MAX(CASE WHEN d.device_id = $1 THEN 1 ELSE 0 END) AS web
+             FROM episode_actions ea
+             JOIN episodes e ON e.id = ea.episode_id
+             JOIN podcasts p ON p.id = e.podcast_id
+             LEFT JOIN devices d ON d.id = ea.device_id
+             WHERE ea.user_id = $2 AND ea.action = 'play' AND ea.timestamp >= $3
+             GROUP BY ea.episode_id, ea.device_id, ea.started, p.id, p.title",
+        )
+        .bind(listening::WEB_DEVICE)
+        .bind(user_id)
+        .bind(listening::lower_bound(from))
+        .fetch_all(&self.pool)
+        .await
+        .map_err(db_err)?;
+        let skip_rows: Vec<PgSkipRow> = sqlx::query_as(
+            "SELECT p.id AS podcast_id, p.title, s.day, s.kind, s.seconds, s.skips
+             FROM listening_skips s JOIN podcasts p ON p.id = s.podcast_id
+             WHERE s.user_id = $1",
+        )
+        .bind(user_id)
+        .fetch_all(&self.pool)
+        .await
+        .map_err(db_err)?;
+
+        let read = stretch_rows.len() + skip_rows.len();
+        let data = ListeningData {
+            stretches: stretch_rows
+                .into_iter()
+                .map(PgStretchRow::into_stretch)
+                .collect(),
+            skips: skip_rows
+                .into_iter()
+                .filter_map(PgSkipRow::into_skip)
+                .collect(),
+        };
+        crate::warn_unreadable_listening_rows(read, &data);
+        Ok(data)
+    }
+}
+
+#[derive(sqlx::FromRow)]
+struct PgStretchRow {
+    podcast_id: Uuid,
+    title: String,
+    episode_id: Uuid,
+    first_at: DateTime<Utc>,
+    started: Option<i32>,
+    position: Option<i32>,
+    total: Option<i32>,
+    web: i32,
+}
+
+impl PgStretchRow {
+    fn into_stretch(self) -> Stretch {
+        Stretch {
+            podcast: PodcastRef {
+                id: self.podcast_id,
+                title: self.title,
+            },
+            episode_id: self.episode_id,
+            first_at: self.first_at,
+            started: self.started.map(i64::from),
+            position: self.position.map(i64::from),
+            total: self.total.map(i64::from),
+            web: self.web != 0,
+        }
+    }
+}
+
+#[derive(sqlx::FromRow)]
+struct PgSkipRow {
+    podcast_id: Uuid,
+    title: String,
+    day: chrono::NaiveDate,
+    kind: String,
+    seconds: i64,
+    skips: i32,
+}
+
+impl PgSkipRow {
+    fn into_skip(self) -> Option<SkipRow> {
+        Some(SkipRow {
+            podcast: PodcastRef {
+                id: self.podcast_id,
+                title: self.title,
+            },
+            day: self.day,
+            kind: crate::counted_skip_kind(&self.kind)?,
+            seconds: self.seconds,
+            skips: i64::from(self.skips),
+        })
     }
 }

@@ -47,7 +47,8 @@ API specification: https://gpoddernet.readthedocs.io/en/latest/api/
 | GET | `/api/2/tags/{count}.json` | Top tags | TODO |
 | GET | `/api/2/tag/{tag}/{count}.json` | Podcasts for a tag | TODO |
 | GET | `/api/2/data/podcast.json` | Podcast metadata | TODO |
-| GET | `/api/2/data/episode.json` | Episode metadata | TODO |
+| GET | `/api/2/data/episode.json` | Episode metadata. Tries the URLs as given, then their normalised form | Done |
+| GET | `/api/2/data/podcast/episodes.json` | Episodes of a podcast; each has a `has_segments` boolean and, for subscribed callers with a session, an `analysis` object and a `cut_map`, with the podcast's `cut_summary` (see Recurring segments) | Done |
 | GET | `/suggestions/{count}.{format}` | Podcast suggestions for user | TODO |
 
 ## Phase 3 — Advanced Features
@@ -88,6 +89,58 @@ API specification: https://gpoddernet.readthedocs.io/en/latest/api/
 | Method | Endpoint | Description | Status |
 |--------|----------|-------------|--------|
 | GET | `/api/2/favorites/{username}.json` | Get favorite episodes | TODO |
+
+## Recurring segments (rpodder extension)
+
+Not part of the gpodder API. Intro and outro jingles and repeated sponsor reads found by audio analysis. Details: [Episodes API](src/api/episodes.md#segments-and-chapters).
+
+| Method | Endpoint | Description |
+|--------|----------|-------------|
+| GET | `/api/2/me/segments?podcast={url}&episode={url}` | Segments and analysis status for one episode (authenticated). Optional `duration_ms`, `copy_url` and `copy_bytes` ask for the segments moved onto the client's own copy of the file; the response names the `podcast_id` |
+| POST | `/api/2/me/cache` | Prepare the shared cache entry of an episode: `{"podcast": "…", "episode": "…"}` → `200` ready/off/failed view, `202` preparing; `400`, `404`, `429`, `503` (authenticated) |
+| GET | `/api/2/me/cache?podcast={url}&episode={url}` | Look up the entry without starting a download (`ready`, `preparing`, `failed`, `off`, `none`) |
+| GET | `/api/2/me/cache/{id}` | The entry's view; ready entries return a playable `url` (a presigned S3 link carries `expires_at`); `{"state":"off"}` when the cache is off |
+| GET | `/api/2/me/cache/{id}/audio` | Disk backend: the cached file, with Range |
+| GET | `/api/2/me/segments?…&cache={id}` | Segments for the cached file; the response has `cache_entry: true` when the id was used |
+| GET | `/api/admin/settings` | Admin: analysis and cache limits with their source, range and default |
+| PUT | `/api/admin/settings` | Admin: change limits, `{"analysis": {"daily_mb": 4096}, "cache": {"max_gb": 40}}`, or switch the cache off with `{"cache": {"enabled": 0}}`; `null` resets one to the configuration value |
+| GET | `/api/admin/cache` | Admin: cache backend, usage, limits and the last cleanup warning |
+| POST | `/api/2/me/skips` | Count segments the player skipped: `{"podcast": "…", "episode": "…", "skipped": [{"kind": "ad\|intro\|outro", "seconds": n}]}` (1 to 3 kinds) → `204` (authenticated; `400`, `404`). Counters per user, podcast, UTC day and kind |
+| GET | `/api/2/me/listening?period=30d\|year\|all` | Your listening stats: audio hours from your synced play actions, ad and intro/outro time skipped in the browser, buckets by day, month or year, and one row per podcast (authenticated; `period` defaults to `year`, others → `400`) |
+| POST | `/api/2/me/segments/report` | Report a segment as wrongly marked: `{"segment_id": "…"}` → `{"reported": true}` (authenticated, idempotent) |
+| DELETE | `/api/2/me/segments/report` | Withdraw your report, same body → `{"reported": false}` |
+| POST | `/api/2/me/analysis/requests` | Queue an episode (and up to 5 following ones) for analysis: `{"podcast": "…", "episode": "…", "following": 0..5}` → `{"result": "queued\|already\|unsupported", "queued": n, "deferred": null\|{"reason", "resumes_at"}}` (authenticated, subscribed; `400`, `403`, `404`, `429` when 20 requested jobs already wait) |
+| GET | `/api/2/me/up-next` | Your Up next list in order: `{"items": [{"episode_id", "podcast_id", "podcast_url", "podcast_title", "podcast_logo_url", "episode_url", "title", "duration", "released", "analysis"?}], "max": 500}`. Items of podcasts you no longer follow are left out (authenticated) |
+| POST | `/api/2/me/up-next` | Add an episode: `{"podcast": "…", "episode": "…", "at": "next\|end"}` → the list with `"result": "added\|moved\|unchanged"` (`next` moves a listed episode to the front, `end` leaves it). `400` bad body, `403` not subscribed, `404` unknown episode, `409` the list holds 500, `422` the episode has no media file |
+| PUT | `/api/2/me/up-next` | Reorder: `{"episode_ids": ["…"]}` → the list. Listed ids take the order given, unknown ids are ignored, stored ids left out keep their order after them; the last write wins (`400` above 1000 ids) |
+| DELETE | `/api/2/me/up-next/{episode_id}` | Remove one episode → the list (idempotent; `400` bad id) |
+| DELETE | `/api/2/me/up-next` | Clear the list → the empty list |
+| GET | `/api/2/chapters/{username}.json` | Also returns segments as chapters (`Intro`, `Outro`, `Ad`), except ones you reported and suppressed ones; a `POST` that writes them back is ignored |
+| GET | `/api/admin/analysis` | Admin: queue, segment and download statistics, and the 10 most recently reported segments |
+| POST | `/api/admin/analysis/reanalyse?podcast={url}` | Admin: queue episodes again (all podcasts without `podcast`) |
+| POST | `/api/admin/analysis/purge?podcast={url}` | Admin: delete segments, fingerprints and jobs (all podcasts without `podcast`) |
+
+`GET /api/2/me/segments` response:
+
+```json
+{
+  "status": "done",
+  "reason": null,
+  "analysed_duration_ms": 150000,
+  "algo_version": 1,
+  "segments": [
+    {"id": "0193a5c2-7e4f-7a31-9c1d-2b5e8f0a1c44", "start_ms": 800, "end_ms": 12000, "kind": "intro", "confidence": 0.88,
+     "reported_by_me": false, "suppressed": false, "reportable": true}
+  ],
+  "copy": null
+}
+```
+
+`status` is one of `disabled`, `queued`, `running`, `learning`, `done`, `failed`, `unsupported`. `reason` explains `failed` and `unsupported` (for example `not_subscribed`, `not_in_feed`, `not_audio`, `unsupported_format`, `http_403`). `kind` is `intro`, `outro`, `ad` or `unknown`. `reported_by_me` says you reported the segment; `suppressed` says 2 users or an admin did, and then no client should skip it. `reportable` is `false` for an ad found only in the client's own copy; reporting it answers `404`.
+
+`copy` is `null` unless the request carried a valid `duration_ms` that differs from `analysed_duration_ms` by more than 2 seconds on a finished analysis. Then it is `{"status": …, "reason": …}`: `pending` (queued or being fetched, ask again), `matched` (`analysed_duration_ms` is the copy's duration and the segments are moved onto it, plus copy-only ads) or `unavailable` with a `reason` of `same_copy`, `different_copy`, `rejected_url`, `not_aligned`, `daily_cap`, `failed` or `busy`. `duration_ms` is 1 to 21 600 000 ms, `copy_url` is the final URL of the client's file (at most 2 048 characters), `copy_bytes` its `Content-Length`; invalid values are ignored. See [Episodes API](src/api/episodes.md#copies-with-different-ads).
+
+The report endpoints answer `400` for a body that is not JSON or a malformed `segment_id`, and `404` when analysis is disabled, for an unknown segment, or for a segment of a private-looking feed you don't subscribe to.
 
 ## Response Format Notes
 

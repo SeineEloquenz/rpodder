@@ -82,7 +82,7 @@ Used by the web UI. After logging in, a `sessionid` cookie is set with a 365-day
 An app password is a separate password for one app. It works wherever your password works over HTTP Basic Auth, and you can revoke it without changing your password.
 
 - Apps that sign in through the Nextcloud provider get one automatically.
-- For other apps, create one under **Settings** → **App passwords** and enter it instead of your password. With SSO this is the way to sync a gpodder.net app without setting an account password.
+- For other apps, create one under **Account** → **App passwords** and enter it instead of your password. With SSO this is the way to sync a gpodder.net app without setting an account password.
 
 App passwords can't manage credentials. They can't create other app passwords, grant access to an app, change your password or use the admin API.
 

@@ -1,5 +1,5 @@
 use axum::{
-    Json,
+    Extension, Json,
     extract::{Path, Query, State},
     http::{HeaderMap, StatusCode},
     response::IntoResponse,
@@ -7,9 +7,12 @@ use axum::{
 use serde::{Deserialize, Serialize};
 
 use rpodder_core::privacy::is_likely_private_url;
-use rpodder_core::repo::{EpisodeRepo, PodcastRepo, SubscriptionRepo, TagRepo};
+use rpodder_core::repo::{EpisodeRepo, PodcastRepo, SegmentRepo, SubscriptionRepo, TagRepo};
+use rpodder_core::types::{CutRow, PodcastCuts, SegmentKind};
 use rpodder_core::url::normalize_url;
 
+use crate::middleware::auth::AuthUser;
+use crate::routes::analysis_requests::{AnalysisView, analysis_views};
 use crate::state::AppState;
 use rpodder_db::{Db, postgres::PgRepo, sqlite::SqliteRepo};
 
@@ -289,6 +292,70 @@ pub struct EpisodeListItem {
     /// Whether `url` is a media file (enclosure) rather than a web page.
     #[serde(skip_serializing_if = "Option::is_none")]
     pub media: Option<bool>,
+    /// Audio analysis found recurring segments (intro, outro, ads) in it.
+    pub has_segments: bool,
+    /// The episode's analysis, for an authenticated subscriber (the web UI).
+    #[serde(skip_serializing_if = "Option::is_none")]
+    pub analysis: Option<AnalysisView>,
+    /// The episode's stored segments, for its cut map; same condition as
+    /// `analysis`, absent when it has none.
+    #[serde(skip_serializing_if = "Option::is_none")]
+    pub cut_map: Option<CutMap>,
+}
+
+/// The podcast's cut totals for the caller (`SegmentRepo::podcast_cuts`).
+#[derive(Debug, Serialize)]
+pub struct CutSummary {
+    pub podcast_id: uuid::Uuid,
+    #[serde(flatten)]
+    pub cuts: PodcastCuts,
+}
+
+/// One episode's segments drawn to scale on its row.
+#[derive(Debug, Serialize)]
+pub struct CutMap {
+    /// The analysed file's length; null when the job has none.
+    pub duration_ms: Option<i64>,
+    pub cuts: Vec<CutView>,
+}
+
+#[derive(Debug, Serialize)]
+pub struct CutView {
+    pub start_ms: i64,
+    pub end_ms: i64,
+    pub kind: SegmentKind,
+    pub reported_by_me: bool,
+    pub suppressed: bool,
+}
+
+/// Whether the episode's primary URL (normalised) is its media, not the item's
+/// web page: the feed parser sets `mimetype` only from an enclosure, and an
+/// item without one is stored under its `<link>`.
+pub(crate) fn primary_is_media(episode: &rpodder_core::types::Episode, primary: &str) -> bool {
+    episode.mimetype.is_some()
+        || episode.link.as_deref().map(normalize_url).as_deref() != Some(primary)
+}
+
+/// Groups `cut_rows` by episode, keeping each episode's rows in order; one
+/// job per episode, so the first row's duration is the episode's.
+fn cut_maps(rows: Vec<CutRow>) -> std::collections::HashMap<uuid::Uuid, CutMap> {
+    let mut maps = std::collections::HashMap::<uuid::Uuid, CutMap>::new();
+    for row in rows {
+        maps.entry(row.episode_id)
+            .or_insert_with(|| CutMap {
+                duration_ms: row.analysed_duration_ms,
+                cuts: Vec::new(),
+            })
+            .cuts
+            .push(CutView {
+                start_ms: row.start_ms,
+                end_ms: row.end_ms,
+                kind: row.kind,
+                reported_by_me: row.reported_by_me,
+                suppressed: row.suppressed,
+            });
+    }
+    maps
 }
 
 #[derive(Debug, Serialize)]
@@ -298,6 +365,9 @@ pub struct PodcastEpisodesResponse {
     /// episodes published since the last check.
     #[serde(skip_serializing_if = "std::ops::Not::not")]
     pub refreshing: bool,
+    /// The podcast's cut totals; same condition as each episode's `analysis`.
+    #[serde(skip_serializing_if = "Option::is_none")]
+    pub cut_summary: Option<CutSummary>,
     pub episodes: Vec<EpisodeListItem>,
     pub total: i64,
     pub page: i64,
@@ -306,6 +376,7 @@ pub struct PodcastEpisodesResponse {
 
 pub async fn podcast_episodes(
     State(state): State<AppState>,
+    auth_user: Option<Extension<AuthUser>>,
     headers: HeaderMap,
     Query(params): Query<PodcastEpisodesQuery>,
 ) -> Result<impl IntoResponse, StatusCode> {
@@ -369,16 +440,44 @@ pub async fn podcast_episodes(
         EpisodeRepo::primary_urls(&repo, &episode_ids).await
     })
     .map_err(|_| StatusCode::INTERNAL_SERVER_ERROR)?;
+    let with_segments =
+        visible_segment_counts(&state, &headers, &params.url, podcast.id, &episode_ids).await?;
+    let listed: Vec<(&rpodder_core::types::Episode, Option<&str>)> = episodes
+        .iter()
+        .map(|e| (e, urls.get(&e.id).map(String::as_str)))
+        .collect();
+    let caller = auth_user.map(|Extension(AuthUser(user))| user);
+    let (mut analysis, mut cuts, cut_summary) =
+        match analysis_caller(&state, &headers, caller, &podcast).await? {
+            Some(user) => {
+                let s = state.settings.analysis();
+                let today = chrono::Utc::now().date_naive();
+                let views = analysis_views(&state, &s, today, &podcast, &listed).await?;
+                let rows = with_repo!(state, |repo| {
+                    SegmentRepo::cut_rows(&repo, &episode_ids, user.id).await
+                })
+                .map_err(|_| StatusCode::INTERNAL_SERVER_ERROR)?;
+                let totals = with_repo!(state, |repo| {
+                    SegmentRepo::podcast_cuts(&repo, podcast.id, user.id).await
+                })
+                .map_err(|_| StatusCode::INTERNAL_SERVER_ERROR)?;
+                (
+                    views,
+                    cut_maps(rows),
+                    Some(CutSummary {
+                        podcast_id: podcast.id,
+                        cuts: totals,
+                    }),
+                )
+            }
+            None => Default::default(),
+        };
 
     let episode_items: Vec<EpisodeListItem> = episodes
         .into_iter()
         .map(|e| {
             let url = urls.remove(&e.id);
-            // The feed parser sets `mimetype` only from an enclosure; an item
-            // without one is stored under its `<link>`.
-            let media = url.as_ref().map(|u| {
-                e.mimetype.is_some() || e.link.as_deref().map(normalize_url).as_ref() != Some(u)
-            });
+            let media = url.as_deref().map(|u| primary_is_media(&e, u));
             EpisodeListItem {
                 title: e.title,
                 description: if e.description.is_empty() {
@@ -391,6 +490,9 @@ pub async fn podcast_episodes(
                 mimetype: e.mimetype,
                 url,
                 media,
+                has_segments: with_segments.contains_key(&e.id),
+                analysis: analysis.remove(&e.id),
+                cut_map: cuts.remove(&e.id),
             }
         })
         .collect();
@@ -398,6 +500,7 @@ pub async fn podcast_episodes(
     Ok(Json(PodcastEpisodesResponse {
         podcast: podcast_to_response(podcast, &params.url),
         refreshing,
+        cut_summary,
         episodes: episode_items,
         total: 0, // TODO: count total episodes
         page,
@@ -405,60 +508,145 @@ pub async fn podcast_episodes(
     }))
 }
 
+/// Segment counts of the given episodes that this caller may know
+/// about: none when analysis is off (no query runs), and none of a private
+/// feed (by any of its addresses) unless the caller is logged in and
+/// subscribed.
+async fn visible_segment_counts(
+    state: &AppState,
+    headers: &HeaderMap,
+    feed_url: &str,
+    podcast_id: uuid::Uuid,
+    episode_ids: &[uuid::Uuid],
+) -> Result<std::collections::HashMap<uuid::Uuid, i64>, StatusCode> {
+    if !crate::analysis::enabled(&state.config) || episode_ids.is_empty() {
+        return Ok(Default::default());
+    }
+    let private = crate::analysis::feed_is_private(&state.db, feed_url, podcast_id)
+        .await
+        .map_err(|_| StatusCode::INTERNAL_SERVER_ERROR)?;
+    if private {
+        let Some((user, _)) = crate::middleware::auth::authenticate(state, headers).await else {
+            return Ok(Default::default());
+        };
+        let subscribed = with_repo!(state, |repo| {
+            SubscriptionRepo::is_subscribed(&repo, user.id, podcast_id).await
+        })
+        .map_err(|_| StatusCode::INTERNAL_SERVER_ERROR)?;
+        if !subscribed {
+            return Ok(Default::default());
+        }
+    }
+    with_repo!(state, |repo| {
+        SegmentRepo::segment_counts(&repo, episode_ids).await
+    })
+    .map_err(|_| StatusCode::INTERNAL_SERVER_ERROR)
+}
+
+/// The caller who gets the analysis fields (each episode's `analysis` and
+/// `cut_map`, the page's `cut_summary`): only when analysis is on and the
+/// caller subscribes to the podcast. The caller is the user the auth layer
+/// resolved (private directory), else the session cookie's user only: Basic
+/// Auth on the public route is ignored here, so gpodder clients pay no
+/// password check for fields the web UI uses.
+async fn analysis_caller(
+    state: &AppState,
+    headers: &HeaderMap,
+    caller: Option<rpodder_core::types::User>,
+    podcast: &rpodder_core::types::Podcast,
+) -> Result<Option<rpodder_core::types::User>, StatusCode> {
+    if !crate::analysis::enabled(&state.config) {
+        return Ok(None);
+    }
+    let caller = match caller {
+        Some(user) => Some(user),
+        None => crate::middleware::auth::session_user(state, headers).await,
+    };
+    let Some(user) = caller else {
+        return Ok(None);
+    };
+    let subscribed = with_repo!(state, |repo| {
+        SubscriptionRepo::is_subscribed(&repo, user.id, podcast.id).await
+    })
+    .map_err(|_| StatusCode::INTERNAL_SERVER_ERROR)?;
+    Ok(subscribed.then_some(user))
+}
+
 // ---------------------------------------------------------------------------
 // GET /api/2/data/episode.json?podcast=X&url=Y
 // ---------------------------------------------------------------------------
 
+/// Title, stored URL, description, link, release date, duration, file size
+/// and media type of an episode, as `episode_data` reads them.
+type EpRow = (
+    String,
+    String,
+    String,
+    Option<String>,
+    Option<String>,
+    Option<i64>,
+    Option<i64>,
+    Option<String>,
+);
+
+/// The episode of `podcast_id` stored under exactly `url` in `episode_urls`.
+async fn episode_row(
+    state: &AppState,
+    podcast_id: uuid::Uuid,
+    url: &str,
+) -> Result<Option<EpRow>, StatusCode> {
+    match &*state.db {
+        Db::Postgres(pool) => sqlx::query_as(
+            "SELECT e.title, eu.url, e.description, e.link, e.released::text, e.duration, e.filesize, e.mimetype
+             FROM episodes e
+             JOIN episode_urls eu ON eu.episode_id = e.id
+             WHERE eu.url = $1 AND e.podcast_id = $2",
+        )
+        .bind(url)
+        .bind(podcast_id)
+        .fetch_optional(pool)
+        .await
+        .map_err(|_| StatusCode::INTERNAL_SERVER_ERROR),
+        Db::Sqlite(pool) => sqlx::query_as(
+            "SELECT e.title, eu.url, e.description, e.link, e.released, e.duration, e.filesize, e.mimetype
+             FROM episodes e
+             JOIN episode_urls eu ON eu.episode_id = e.id
+             WHERE eu.url = ? AND e.podcast_id = ?",
+        )
+        .bind(url)
+        .bind(podcast_id.to_string())
+        .fetch_optional(pool)
+        .await
+        .map_err(|_| StatusCode::INTERNAL_SERVER_ERROR),
+    }
+}
+
+/// GET /api/2/data/episode.json?podcast=<feed url>&url=<episode url>
+///
+/// Both URLs are tried as given first, exactly as before, and only on a miss
+/// in their normalised form (the form the feed updater stores): a trailing
+/// slash, an empty fragment or an upper-case host still finds the episode.
 pub async fn episode_data(
     State(state): State<AppState>,
     Query(params): Query<EpisodeDataQuery>,
 ) -> Result<impl IntoResponse, StatusCode> {
-    let podcast = with_repo!(state, |repo| {
+    let found = with_repo!(state, |repo| {
         PodcastRepo::find_by_url(&repo, &params.podcast).await
     })
-    .map_err(|_| StatusCode::INTERNAL_SERVER_ERROR)?
-    .ok_or(StatusCode::NOT_FOUND)?;
-
-    // Find episode by URL in episode_urls table
-    type EpRow = (
-        String,
-        String,
-        String,
-        Option<String>,
-        Option<String>,
-        Option<i64>,
-        Option<i64>,
-        Option<String>,
-    );
-    let episode: Option<EpRow> = match &*state.db {
-        Db::Postgres(pool) => {
-            sqlx::query_as(
-                "SELECT e.title, eu.url, e.description, e.link, e.released::text, e.duration, e.filesize, e.mimetype
-                 FROM episodes e
-                 JOIN episode_urls eu ON eu.episode_id = e.id
-                 WHERE eu.url = $1 AND e.podcast_id = $2",
-            )
-            .bind(&params.url)
-            .bind(podcast.id)
-            .fetch_optional(pool)
-            .await
-            .map_err(|_| StatusCode::INTERNAL_SERVER_ERROR)?
-        }
-        Db::Sqlite(pool) => {
-            sqlx::query_as(
-                "SELECT e.title, eu.url, e.description, e.link, e.released, e.duration, e.filesize, e.mimetype
-                 FROM episodes e
-                 JOIN episode_urls eu ON eu.episode_id = e.id
-                 WHERE eu.url = ? AND e.podcast_id = ?",
-            )
-            .bind(&params.url)
-            .bind(podcast.id.to_string())
-            .fetch_optional(pool)
-            .await
-            .map_err(|_| StatusCode::INTERNAL_SERVER_ERROR)?
-        }
+    .map_err(|_| StatusCode::INTERNAL_SERVER_ERROR)?;
+    let podcast = match found {
+        Some(podcast) => podcast,
+        None => with_repo!(state, |repo| {
+            PodcastRepo::find_by_url(&repo, &normalize_url(&params.podcast)).await
+        })
+        .map_err(|_| StatusCode::INTERNAL_SERVER_ERROR)?
+        .ok_or(StatusCode::NOT_FOUND)?,
     };
 
+    let episode = match episode_row(&state, podcast.id, &params.url).await? {
+        Some(row) => Some(row),
+        None => episode_row(&state, podcast.id, &normalize_url(&params.url)).await?,
+    };
     let (title, url, description, _link, released, duration, filesize, mimetype) =
         episode.ok_or(StatusCode::NOT_FOUND)?;
 
@@ -760,7 +948,10 @@ impl From<PodcastRow> for rpodder_core::types::Podcast {
     }
 }
 
-fn podcast_to_response(p: rpodder_core::types::Podcast, url_hint: &str) -> PodcastResponse {
+pub(crate) fn podcast_to_response(
+    p: rpodder_core::types::Podcast,
+    url_hint: &str,
+) -> PodcastResponse {
     PodcastResponse {
         url: if url_hint.is_empty() {
             String::new()
@@ -834,4 +1025,48 @@ async fn lookup_podcast_url(state: &AppState, podcast_id: uuid::Uuid) -> Option<
         }
     };
     result.map(|(url,)| url)
+}
+
+#[cfg(test)]
+mod tests {
+    use chrono::Utc;
+    use rpodder_core::types::Episode;
+    use uuid::Uuid;
+
+    use super::primary_is_media;
+
+    fn episode(mimetype: Option<&str>, link: Option<&str>) -> Episode {
+        Episode {
+            id: Uuid::now_v7(),
+            podcast_id: Uuid::now_v7(),
+            guid: None,
+            title: String::new(),
+            description: String::new(),
+            link: link.map(str::to_string),
+            released: None,
+            duration: None,
+            filesize: None,
+            mimetype: mimetype.map(str::to_string),
+            content_hash: 0,
+            created_at: Utc::now(),
+            updated_at: Utc::now(),
+        }
+    }
+
+    #[test]
+    fn primary_is_media_cases() {
+        let page = "https://example.com/ep1";
+        // An enclosure: media whatever the link says.
+        assert!(primary_is_media(
+            &episode(Some("audio/mpeg"), Some(page)),
+            page
+        ));
+        // Link-only item: stored under its link, a web page.
+        assert!(!primary_is_media(&episode(None, Some(page)), page));
+        // No link: the URL came from somewhere else (an action upload).
+        assert!(primary_is_media(
+            &episode(None, None),
+            "https://cdn.example.com/a.mp3"
+        ));
+    }
 }

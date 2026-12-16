@@ -1,9 +1,13 @@
+mod analysis;
+mod cache;
 mod config;
 mod email;
+mod features;
 mod feed_updater;
 mod middleware;
 mod podcast_index;
 mod routes;
+mod settings;
 mod state;
 #[cfg(test)]
 mod tests;
@@ -54,6 +58,38 @@ enum Commands {
 
     /// Repair database (rebuild FTS5 index)
     Repair,
+
+    /// Audio analysis (recurring jingles and ads)
+    Analysis {
+        #[command(subcommand)]
+        action: AnalysisAction,
+    },
+}
+
+#[derive(Subcommand)]
+enum AnalysisAction {
+    /// Print job and segment counts as JSON
+    Status,
+    /// Re-queue analysed, failed and unsupported episodes
+    Reanalyse {
+        /// Feed URL of one podcast (default: every podcast)
+        #[arg(long)]
+        podcast: Option<String>,
+    },
+    /// Delete fingerprints, segments and jobs
+    Purge {
+        /// Feed URL of one podcast (default: every podcast)
+        #[arg(long)]
+        podcast: Option<String>,
+    },
+    /// Re-derive segments from stored matches (no download). Run it while
+    /// analysis is idle, or run it again afterwards: an episode analysed
+    /// meanwhile can leave a neighbour's segments derived from older matches
+    Recompute {
+        /// Feed URL of one podcast (default: every podcast with fingerprints)
+        #[arg(long)]
+        podcast: Option<String>,
+    },
 }
 
 #[derive(Subcommand)]
@@ -100,6 +136,7 @@ async fn main() -> anyhow::Result<()> {
             let db = Db::connect(&cfg.database_url).await?;
             db.repair().await
         }
+        Commands::Analysis { action } => cmd_analysis(cfg, action).await,
     }
 }
 
@@ -134,13 +171,23 @@ async fn cmd_serve(cfg: config::AppConfig) -> anyhow::Result<()> {
         oauth = cfg.oauth_configured(),
         podcastindex = cfg.podcastindex_configured(),
         allow_private_feeds = cfg.allow_private_feeds,
+        audio_analysis = analysis::enabled(&cfg),
         "server config"
     );
 
+    let live = settings::LiveSettings::load(&cfg, &db).await?;
     let db = Arc::new(db);
+    // Its startup sweep runs before any analysis job.
+    let (episode_cache, cache_status) =
+        cache::EpisodeCache::from_config(&cfg, db.clone(), live.clone()).await;
     let state = AppState {
         db: db.clone(),
         config: Arc::new(cfg.clone()),
+        copies: Arc::new(analysis::copy_queue::CopyQueue::default()),
+        settings: live.clone(),
+        cache: episode_cache,
+        cache_status,
+        feature_tests: Arc::default(),
     };
     let app = api_router(state.clone());
 
@@ -151,6 +198,19 @@ async fn cmd_serve(cfg: config::AppConfig) -> anyhow::Result<()> {
         tokio::time::sleep(std::time::Duration::from_secs(10)).await;
         feed_updater::run_feed_update_loop(db_for_updater, 1800).await;
     });
+
+    #[cfg(feature = "audio-analysis")]
+    if analysis::enabled(&cfg)
+        && let Err(e) = analysis::start(
+            db.clone(),
+            live.clone(),
+            state.cache.clone(),
+            state.copies.clone(),
+        )
+        .await
+    {
+        tracing::error!(error = %e, "audio analysis not started");
+    }
 
     // Spawn dedicated metrics server on a separate port (if enabled)
     if cfg.metrics_enabled {
@@ -184,6 +244,65 @@ async fn cmd_serve(cfg: config::AppConfig) -> anyhow::Result<()> {
 
     tracing::info!("server shut down gracefully");
     Ok(())
+}
+
+async fn cmd_analysis(cfg: config::AppConfig, action: AnalysisAction) -> anyhow::Result<()> {
+    use routes::analysis_admin::{purge, requeue, stats};
+
+    let db = Db::connect(&cfg.database_url).await?;
+    match action {
+        AnalysisAction::Status => {
+            println!("{}", serde_json::to_string_pretty(&stats(&db).await?)?);
+        }
+        AnalysisAction::Reanalyse { podcast } => {
+            let n = requeue(&db, &analysis_scope(&db, podcast.as_deref()).await?).await?;
+            println!("{}", serde_json::json!({ "requeued": n }));
+        }
+        AnalysisAction::Purge { podcast } => {
+            let n = purge(&db, &analysis_scope(&db, podcast.as_deref()).await?).await?;
+            println!("{}", serde_json::json!({ "purged": n }));
+        }
+        AnalysisAction::Recompute { podcast } => {
+            let podcast_id = analysis_scope(&db, podcast.as_deref()).await?.podcast_id();
+            recompute(db, &cfg, podcast_id).await?;
+        }
+    }
+    Ok(())
+}
+
+/// `rpodder analysis recompute`: re-derive segments from stored matches.
+#[cfg(feature = "audio-analysis")]
+async fn recompute(
+    db: Db,
+    cfg: &config::AppConfig,
+    podcast: Option<uuid::Uuid>,
+) -> anyhow::Result<()> {
+    // Configuration defaults by design: admin overrides are not read.
+    let settings = settings::LiveSettings::from_config(cfg);
+    let (podcasts, fingerprints) =
+        analysis::recompute_scope(Arc::new(db), settings, podcast).await?;
+    println!(
+        "{}",
+        serde_json::json!({ "podcasts": podcasts, "fingerprints": fingerprints })
+    );
+    Ok(())
+}
+
+#[cfg(not(feature = "audio-analysis"))]
+async fn recompute(_: Db, _: &config::AppConfig, _: Option<uuid::Uuid>) -> anyhow::Result<()> {
+    anyhow::bail!("this build has no audio analysis (the audio-analysis feature is off)")
+}
+
+/// The podcast a CLI analysis command applies to (all when no URL is given).
+async fn analysis_scope(
+    db: &Db,
+    podcast_url: Option<&str>,
+) -> anyhow::Result<routes::analysis_admin::Scope> {
+    use routes::analysis_admin::{Scope, scope};
+    match scope(db, podcast_url).await? {
+        Scope::Unknown => anyhow::bail!("unknown podcast"),
+        known => Ok(known),
+    }
 }
 
 async fn cmd_migrate(cfg: config::AppConfig) -> anyhow::Result<()> {
@@ -378,6 +497,35 @@ fn api_router(state: AppState) -> Router {
         .route("/api/2/me/holdings", get(routes::subscriptions::holdings))
         .route("/api/2/me/password", post(routes::admin::change_password))
         .route("/api/2/me/build", get(routes::health::build_info))
+        .route("/api/2/me/segments", get(routes::segments::me_segments))
+        .route("/api/2/me/skips", post(routes::skips::report_skips))
+        .route("/api/2/me/listening", get(routes::listening::listening))
+        .route(
+            "/api/2/me/cache",
+            get(routes::cache::lookup).post(routes::cache::prepare),
+        )
+        .route("/api/2/me/cache/{id}", get(routes::cache::by_id))
+        .route("/api/2/me/cache/{id}/audio", get(routes::cache::audio))
+        .route(
+            "/api/2/me/analysis/requests",
+            post(routes::analysis_requests::request_analysis),
+        )
+        .route(
+            "/api/2/me/up-next",
+            get(routes::up_next::list)
+                .post(routes::up_next::add)
+                .put(routes::up_next::reorder)
+                .delete(routes::up_next::clear),
+        )
+        .route(
+            "/api/2/me/up-next/{episode_id}",
+            axum::routing::delete(routes::up_next::remove),
+        )
+        .route(
+            "/api/2/me/segments/report",
+            post(routes::segment_reports::report_segment)
+                .delete(routes::segment_reports::unreport_segment),
+        )
         .route(
             "/api/2/me/upgrades",
             get(routes::admin::subscription_upgrades),
@@ -459,6 +607,25 @@ fn api_router(state: AppState) -> Router {
             "/api/admin/feeds/update/single",
             post(routes::admin::force_single_feed_update),
         )
+        .route("/api/admin/analysis", get(routes::analysis_admin::status))
+        .route(
+            "/api/admin/analysis/reanalyse",
+            post(routes::analysis_admin::reanalyse),
+        )
+        .route(
+            "/api/admin/analysis/purge",
+            post(routes::analysis_admin::purge_analysis),
+        )
+        .route(
+            "/api/admin/settings",
+            get(routes::admin_settings::get_settings).put(routes::admin_settings::put_settings),
+        )
+        .route("/api/admin/cache", get(routes::admin_settings::get_cache))
+        .route("/api/admin/features", get(routes::features::list))
+        .route(
+            "/api/admin/features/{id}/test",
+            post(routes::features::test),
+        )
         .route_layer(axum_mw::from_fn(middleware::auth::require_admin_layer()))
         .route_layer(axum_mw::from_fn(middleware::auth::require_auth_layer(
             state.clone(),
@@ -539,7 +706,7 @@ fn api_router(state: AppState) -> Router {
         .merge(public)
         .merge(directory)
         .layer(CorsLayer::permissive())
-        .layer(TraceLayer::new_for_http())
+        .layer(TraceLayer::new_for_http().make_span_with(request_span))
         .layer(ConcurrencyLimitLayer::new(200)) // Max 200 concurrent requests
         .with_state(state);
 
@@ -550,6 +717,12 @@ fn api_router(state: AppState) -> Router {
     }
 
     app
+}
+
+/// The span of a request: method and path only. The query string is left
+/// out, since feed and episode URLs passed as parameters can hold tokens.
+fn request_span(req: &axum::http::Request<axum::body::Body>) -> tracing::Span {
+    tracing::debug_span!("request", method = %req.method(), path = %req.uri().path())
 }
 
 async fn shutdown_signal() {

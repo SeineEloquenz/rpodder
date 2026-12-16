@@ -5,6 +5,7 @@ use sqlx::SqlitePool;
 use uuid::Uuid;
 
 use rpodder_core::error::AppError;
+use rpodder_core::listening::{self, ListeningData, PodcastRef, SkipRow, Stretch};
 use rpodder_core::repo::{self, Result};
 use rpodder_core::types::*;
 
@@ -19,7 +20,7 @@ impl SqliteRepo {
     }
 }
 
-fn uuid_str(u: &Uuid) -> String {
+pub(crate) fn uuid_str(u: &Uuid) -> String {
     u.to_string()
 }
 
@@ -162,6 +163,42 @@ impl repo::UserRepo for SqliteRepo {
         .await
         .map_err(|e| AppError::Internal(e.to_string()))?;
         Ok(row.map(|r| r.into()))
+    }
+
+    async fn find_by_sso_subject(&self, subject: &str) -> Result<Option<User>> {
+        let row: Option<SqliteUserRow> = sqlx::query_as(
+            "SELECT id, username, password_hash, email, is_active, is_admin, created_at
+             FROM users WHERE sso_subject = ?",
+        )
+        .bind(subject)
+        .fetch_optional(&self.pool)
+        .await
+        .map_err(|e| AppError::Internal(e.to_string()))?;
+        Ok(row.map(|r| r.into()))
+    }
+
+    async fn sso_grace_open(&self, user_id: Uuid) -> Result<bool> {
+        // RFC 3339 text, compared as the sessions' `expires_at` it was copied from.
+        let now = Utc::now().to_rfc3339();
+        let found: Option<(i64,)> =
+            sqlx::query_as("SELECT 1 FROM users WHERE id = ? AND sso_grace_until > ?")
+                .bind(uuid_str(&user_id))
+                .bind(&now)
+                .fetch_optional(&self.pool)
+                .await
+                .map_err(|e| AppError::Internal(e.to_string()))?;
+        Ok(found.is_some())
+    }
+
+    async fn link_sso_subject(&self, user_id: Uuid, subject: &str) -> Result<bool> {
+        let result =
+            sqlx::query("UPDATE users SET sso_subject = ? WHERE id = ? AND sso_subject IS NULL")
+                .bind(subject)
+                .bind(uuid_str(&user_id))
+                .execute(&self.pool)
+                .await
+                .map_err(|e| AppError::Internal(e.to_string()))?;
+        Ok(result.rows_affected() == 1)
     }
 }
 
@@ -856,6 +893,18 @@ impl repo::SubscriptionRepo for SqliteRepo {
         Ok(rows.into_iter().map(Into::into).collect())
     }
 
+    async fn is_subscribed(&self, user_id: Uuid, podcast_id: Uuid) -> Result<bool> {
+        let (subscribed,): (bool,) = sqlx::query_as(
+            "SELECT EXISTS (SELECT 1 FROM subscriptions WHERE user_id = ? AND podcast_id = ?)",
+        )
+        .bind(uuid_str(&user_id))
+        .bind(uuid_str(&podcast_id))
+        .fetch_one(&self.pool)
+        .await
+        .map_err(|e| AppError::Internal(e.to_string()))?;
+        Ok(subscribed)
+    }
+
     async fn migrate_podcast(&self, from_podcast_id: Uuid, to_podcast_id: Uuid) -> Result<()> {
         sqlx::query("UPDATE subscriptions SET podcast_id = ? WHERE podcast_id = ?")
             .bind(uuid_str(&to_podcast_id))
@@ -878,7 +927,7 @@ impl repo::SubscriptionRepo for SqliteRepo {
 // ---------------------------------------------------------------------------
 
 #[derive(sqlx::FromRow)]
-struct SqliteEpisodeRow {
+pub(crate) struct SqliteEpisodeRow {
     id: String,
     podcast_id: String,
     guid: Option<String>,
@@ -1074,7 +1123,7 @@ impl repo::EpisodeRepo for SqliteRepo {
             "SELECT id, podcast_id, guid, title, description, link,
                     released, duration, filesize, mimetype, content_hash, created_at, updated_at
              FROM episodes WHERE podcast_id = ?
-             ORDER BY released DESC
+             ORDER BY released DESC, created_at DESC, id DESC
              LIMIT ? OFFSET ?",
         )
         .bind(uuid_str(&podcast_id))
@@ -1135,6 +1184,24 @@ impl repo::EpisodeRepo for SqliteRepo {
         .await
         .map_err(|e| AppError::Internal(e.to_string()))?;
         Ok(())
+    }
+
+    async fn find_by_url(&self, podcast_id: Uuid, url: &str) -> Result<Option<Episode>> {
+        let row: Option<SqliteEpisodeRow> = sqlx::query_as(
+            "SELECT e.id, e.podcast_id, e.guid, e.title, e.description, e.link,
+                    e.released, e.duration, e.filesize, e.mimetype, e.content_hash,
+                    e.created_at, e.updated_at
+             FROM episodes e
+             JOIN episode_urls eu ON eu.episode_id = e.id
+             WHERE e.podcast_id = ? AND eu.url = ?
+             LIMIT 1",
+        )
+        .bind(uuid_str(&podcast_id))
+        .bind(url)
+        .fetch_optional(&self.pool)
+        .await
+        .map_err(|e| AppError::Internal(e.to_string()))?;
+        Ok(row.map(Into::into))
     }
 }
 
@@ -1924,6 +1991,146 @@ impl repo::SessionRepo for SqliteRepo {
             .await
             .map_err(|e| AppError::Internal(e.to_string()))?;
         Ok(result.rows_affected())
+    }
+}
+
+impl repo::ListeningRepo for SqliteRepo {
+    async fn add_skips(
+        &self,
+        user_id: Uuid,
+        podcast_id: Uuid,
+        day: chrono::NaiveDate,
+        skips: &[(SegmentKind, i64)],
+    ) -> Result<()> {
+        let err = |e: sqlx::Error| AppError::Internal(e.to_string());
+        let (user, podcast) = (uuid_str(&user_id), uuid_str(&podcast_id));
+        let day = day.format("%Y-%m-%d").to_string();
+        let mut tx = self.pool.begin().await.map_err(err)?;
+        for (kind, seconds) in skips {
+            sqlx::query(
+                "INSERT INTO listening_skips (user_id, podcast_id, day, kind, seconds, skips)
+                 VALUES (?, ?, ?, ?, ?, 1)
+                 ON CONFLICT (user_id, podcast_id, day, kind) DO UPDATE
+                 SET seconds = listening_skips.seconds + excluded.seconds,
+                     skips = listening_skips.skips + 1",
+            )
+            .bind(&user)
+            .bind(&podcast)
+            .bind(&day)
+            .bind(kind.as_str())
+            .bind(seconds)
+            .execute(&mut *tx)
+            .await
+            .map_err(err)?;
+        }
+        tx.commit().await.map_err(err)
+    }
+
+    async fn listening_data(
+        &self,
+        user_id: Uuid,
+        from: Option<chrono::NaiveDate>,
+    ) -> Result<ListeningData> {
+        let err = |e: sqlx::Error| AppError::Internal(e.to_string());
+        let user = uuid_str(&user_id);
+        // Every timestamp is written by `to_rfc3339()` (`+00:00`, fraction only when
+        // non-zero), so text order against a midnight bound is chronological.
+        let stretch_rows: Vec<SqliteStretchRow> = sqlx::query_as(
+            "SELECT p.id AS podcast_id, p.title, ea.episode_id, MIN(ea.timestamp) AS first_at,
+                    ea.started, MAX(ea.position) AS position, MAX(ea.total) AS total,
+                    MAX(CASE WHEN d.device_id = ? THEN 1 ELSE 0 END) AS web
+             FROM episode_actions ea
+             JOIN episodes e ON e.id = ea.episode_id
+             JOIN podcasts p ON p.id = e.podcast_id
+             LEFT JOIN devices d ON d.id = ea.device_id
+             WHERE ea.user_id = ? AND ea.action = 'play' AND ea.timestamp >= ?
+             GROUP BY ea.episode_id, ea.device_id, ea.started, p.id, p.title",
+        )
+        .bind(listening::WEB_DEVICE)
+        .bind(&user)
+        .bind(listening::lower_bound(from).to_rfc3339())
+        .fetch_all(&self.pool)
+        .await
+        .map_err(err)?;
+        let skip_rows: Vec<SqliteSkipRow> = sqlx::query_as(
+            "SELECT p.id AS podcast_id, p.title, s.day, s.kind, s.seconds, s.skips
+             FROM listening_skips s JOIN podcasts p ON p.id = s.podcast_id
+             WHERE s.user_id = ?",
+        )
+        .bind(&user)
+        .fetch_all(&self.pool)
+        .await
+        .map_err(err)?;
+
+        let read = stretch_rows.len() + skip_rows.len();
+        let data = ListeningData {
+            stretches: stretch_rows
+                .into_iter()
+                .filter_map(SqliteStretchRow::into_stretch)
+                .collect(),
+            skips: skip_rows
+                .into_iter()
+                .filter_map(SqliteSkipRow::into_skip)
+                .collect(),
+        };
+        crate::warn_unreadable_listening_rows(read, &data);
+        Ok(data)
+    }
+}
+
+#[derive(sqlx::FromRow)]
+struct SqliteStretchRow {
+    podcast_id: String,
+    title: String,
+    episode_id: String,
+    first_at: String,
+    started: Option<i64>,
+    position: Option<i64>,
+    total: Option<i64>,
+    web: i64,
+}
+
+impl SqliteStretchRow {
+    fn into_stretch(self) -> Option<Stretch> {
+        Some(Stretch {
+            podcast: PodcastRef {
+                id: Uuid::parse_str(&self.podcast_id).ok()?,
+                title: self.title,
+            },
+            episode_id: Uuid::parse_str(&self.episode_id).ok()?,
+            first_at: DateTime::parse_from_rfc3339(&self.first_at)
+                .ok()?
+                .with_timezone(&Utc),
+            started: self.started,
+            position: self.position,
+            total: self.total,
+            web: self.web != 0,
+        })
+    }
+}
+
+#[derive(sqlx::FromRow)]
+struct SqliteSkipRow {
+    podcast_id: String,
+    title: String,
+    day: String,
+    kind: String,
+    seconds: i64,
+    skips: i64,
+}
+
+impl SqliteSkipRow {
+    fn into_skip(self) -> Option<SkipRow> {
+        Some(SkipRow {
+            podcast: PodcastRef {
+                id: Uuid::parse_str(&self.podcast_id).ok()?,
+                title: self.title,
+            },
+            day: chrono::NaiveDate::parse_from_str(&self.day, "%Y-%m-%d").ok()?,
+            kind: crate::counted_skip_kind(&self.kind)?,
+            seconds: self.seconds,
+            skips: self.skips,
+        })
     }
 }
 

@@ -4,7 +4,6 @@
 #   dev        PostgreSQL + dev server with cargo-watch live reload
 #   release    PostgreSQL + production release build
 #   sqlite     Self-contained SQLite mode (no external DB)
-#   frontend   Standalone Svelte frontend (nginx) + API backend
 #
 # Usage:
 #   docker compose --profile dev up -d            # dev mode (cargo-watch)
@@ -108,6 +107,16 @@ services:
       RPODDER_METRICS_PORT: "9091"
       # Local dev/E2E: the mock feeds run on the compose network.
       RPODDER_ALLOW_PRIVATE_FEEDS: "true"
+      # Audio analysis: how many recent episodes get analysed, and the random
+      # start delay (the E2E run sets 4 and 0).
+      RPODDER_ANALYSIS_BACKFILL_EPISODES: ${RPODDER_ANALYSIS_BACKFILL_EPISODES:-10}
+      RPODDER_ANALYSIS_START_DELAY_MAX_MINUTES: ${RPODDER_ANALYSIS_START_DELAY_MAX_MINUTES:-60}
+      RPODDER_ANALYSIS_USER_DAILY_MB: ${RPODDER_ANALYSIS_USER_DAILY_MB:--1}
+      # Episode cache (the E2E run uses the disk backend)
+      RPODDER_CACHE_BACKEND: ${RPODDER_CACHE_BACKEND:-off}
+      RPODDER_CACHE_DIR: /app/data/cache
+    volumes:
+      - release-cache:/app/data/cache
     healthcheck:
       <<: *rpodder-healthcheck
     depends_on:
@@ -136,6 +145,14 @@ services:
       RPODDER_PORT: "3005"
       # Local dev/E2E: the mock feeds run on the compose network.
       RPODDER_ALLOW_PRIVATE_FEEDS: "true"
+      # Audio analysis: how many recent episodes get analysed, and the random
+      # start delay (the E2E run sets 4 and 0).
+      RPODDER_ANALYSIS_BACKFILL_EPISODES: ${RPODDER_ANALYSIS_BACKFILL_EPISODES:-10}
+      RPODDER_ANALYSIS_START_DELAY_MAX_MINUTES: ${RPODDER_ANALYSIS_START_DELAY_MAX_MINUTES:-60}
+      RPODDER_ANALYSIS_USER_DAILY_MB: ${RPODDER_ANALYSIS_USER_DAILY_MB:--1}
+      # Episode cache (the E2E run uses the disk backend)
+      RPODDER_CACHE_BACKEND: ${RPODDER_CACHE_BACKEND:-off}
+      RPODDER_CACHE_DIR: /app/data/cache
     healthcheck:
       <<: *rpodder-healthcheck
     profiles:
@@ -158,48 +175,9 @@ services:
     profiles:
       - test
 
-  # ---------------------------------------------------------------------------
-  # Standalone frontend (Svelte SPA served by nginx)
-  # ---------------------------------------------------------------------------
-  rpodder-web:
-    build:
-      context: ./web
-      dockerfile: Dockerfile
-    labels:
-      <<: *rpodder-labels
-      com.docker.compose.description: "rpodder web UI (nginx)"
-    ports:
-      - "8080:8080"
-    depends_on:
-      rpodder-api:
-        condition: service_started
-    profiles:
-      - frontend
-
-  # API-only backend (no embedded UI) for separate frontend
-  rpodder-api:
-    build:
-      context: .
-      dockerfile: Dockerfile
-      args:
-        CARGO_BUILD_FLAGS: "--no-default-features"
-    labels:
-      <<: *rpodder-labels
-      com.docker.compose.description: "rpodder API (no UI)"
-    ports:
-      - "3005:3005"
-    volumes:
-      - sqlite-data:/app/data
-    environment:
-      RPODDER_DATABASE_URL: sqlite:///app/data/rpodder.db
-      RPODDER_PORT: "3005"
-      # Local dev/E2E: the mock feeds run on the compose network.
-      RPODDER_ALLOW_PRIVATE_FEEDS: "true"
-    profiles:
-      - frontend
-
 volumes:
   pgdata:
   cargo-cache:
   target-cache:
   sqlite-data:
+  release-cache:

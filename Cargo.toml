@@ -5,13 +5,14 @@ members = [
     "crates/rpodder-core",
     "crates/rpodder-db",
     "crates/rpodder-feed",
+    "crates/rpodder-audio",
 ]
 
 [workspace.package]
-version = "2026.11.1"
+version = "2026.12.0"
 edition = "2024"
 license = "AGPL-3.0-or-later"
-repository = "https://github.com/TODO/rpodder"
+repository = "https://github.com/thekoma/rpodder"
 
 [workspace.dependencies]
 # async runtime
@@ -21,7 +22,7 @@ tokio = { version = "1", features = ["full"] }
 axum = { version = "0.8", features = ["macros"] }
 axum-extra = { version = "0.12", features = ["typed-header", "cookie"] }
 tower = { version = "0.5", features = ["limit"] }
-tower-http = { version = "0.7", features = ["cors", "trace", "compression-gzip"] }
+tower-http = { version = "0.7", features = ["cors", "trace", "compression-gzip", "fs"] }
 
 # database
 sqlx = { version = "0.9", features = ["runtime-tokio", "tls-rustls", "postgres", "sqlite", "chrono", "uuid"] }
@@ -66,3 +67,4 @@ anyhow = "1"
 rpodder-core = { path = "crates/rpodder-core" }
 rpodder-db = { path = "crates/rpodder-db" }
 rpodder-feed = { path = "crates/rpodder-feed" }
+rpodder-audio = { path = "crates/rpodder-audio" }

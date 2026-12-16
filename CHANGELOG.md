@@ -1,5 +1,37 @@
 # Changelog
 
+## 2026.12.0 — 2026-12-04
+
+### Added
+- **The web player skips intros, outros and recurring ads** — the server listens to each episode once (Chromaprint fingerprints, pure Rust, no ffmpeg) and finds the jingles and ad spots that come back across episodes, or in another podcast. The web player skips them and shows a toast with **Undo**; after you seek it offers a skip button instead. **Skip jingles** and **Skip ads** are on by default, in Settings and per podcast. The cuts show on the seek bar and in the chapters API. rpodder never edits the audio: it plays the publisher's file and jumps.
+- **Hosts with dynamic ads** — when the player's copy has other ads than the one the server analysed (more than 2 s apart), the server aligns the player's copy to it, so the cuts still land in the right place. A host whose redirect chain has a hop without CORS (The Daily) can't be matched.
+- **Report a wrong cut** — **Don't skip this** in the Now playing panel, or `POST /api/2/me/segments/report`. A cut reported by 2 users or 1 admin is no longer skipped for anyone.
+- **Analysis on request** — the episode menu on the podcast page has **Analyse** and **Analyse this and the next 5**, and every row shows its analysis state. A per-user daily cap is available.
+- **A new player** — one full-width seek bar that shows the cuts and seeks by click, drag or keyboard; a Now playing panel from 1024 px with the episode's description and its cuts; after a reload the last episode comes back paused 5 s before where it stopped (Play or Space resumes, never autoplay).
+- **Up next** — a listening queue in the Now playing panel and the phone sheet: **Play next** and **Add to Up next** from the episode menu, drag or keyboard to reorder, and the next episode starts when one ends. The first three are analysed ahead.
+- **Cuts on the podcast page** — a summary of what analysis found for the podcast, with its own skip settings.
+- **Listening stats** — History → Listening shows the hours heard on every synced device, the ad and jingle time the web player skipped, and a table per podcast.
+- **An optional shared episode cache** — `RPODDER_CACHE_BACKEND=disk` or `s3` (off by default): the web player plays rpodder's copy of the publisher's file, one copy per episode shared by every user who may play it, so the cuts fit shows with dynamic ads. Old copies leave by retention, maximum size and free disk space. Admins can switch it off and on in Server settings without a restart; switched off, it stores nothing new and empties itself.
+- **A Status page** — `/status` (`/admin` redirects there) lists every optional feature (episode cache, audio analysis, single sign-on, email, registration, public directory, Podcast Index search, metrics, web UI) with a lamp (Off, On, Attention, Failing), what it needs, and recipes for turning it on in Helm, compose or plain environment variables. Episode cache, single sign-on, email and Podcast Index have a **Test** button. A brass count on the Status tab shows how many features need attention or are failing, and the metric `rpodder_feature_state{feature,state}` reports the same.
+- **Server settings behind a gear** — administrators edit the analysis and cache limits, grouped by feature, in the page behind the gear in the top bar (`/settings`); the environment stays the default, and a value set there can be reset. The Users list is at the bottom of it. Status keeps the totals, the feed refresh and the analysis queue.
+- **Account** — your own settings (profile, theme, web player, skip preferences, export, password) moved to `/account`.
+
+### Changed
+- **Audio analysis is on by default** — the server downloads the new episodes of every podcast with at least one subscriber, private feeds included (their cuts show only to subscribers), and the 10 newest when a podcast is added. It sends the User-Agent `rpodder-skipbot`, at most 2 MB/s, and starts 10 s to 60 min after startup. Turn it off with `RPODDER_AUDIO_ANALYSIS_ENABLED=false`, or build without the `audio-analysis` feature.
+- **Database migrations 006–017** run at startup on PostgreSQL and SQLite.
+- **Request logs record paths without query strings.**
+- **The standalone frontend compose profile is gone** (`web/Dockerfile`, `web/nginx.conf`): rpodder serves the web UI itself. The API-only build (`--no-default-features`) stays.
+
+- **Helm chart 0.2.0 mounts the data volume at `/app/data`** — **breaking for values files written for 0.1.0.** The chart now has one volume per feature (data, and cache when the disk cache is on), and rejects wrong combinations at install time with a message saying what to change. A values file that sets `sqlite:///data/…` fails: change it to `sqlite:///app/data/rpodder.db`. The volume itself is unchanged, so the database stays where it was. See the Kubernetes guide.
+
+### Security
+- **SSO accounts follow the provider's identity** — rpodder links an account to the provider's `sub` at its first SSO login and finds it by `sub` afterwards. A provider user named like an existing account no longer logs into it: that account is linked only from a session of it in the same browser; otherwise the login is refused with a page that explains how to link. SSO logins use PKCE and a nonce, and the ID token's issuer, audience, expiry and nonce are checked. **Upgrading:** an SSO account with an unexpired SSO session at the upgrade is linked at its next SSO login, even after a logout, until that session would expire; after that, an admin sets a password, the user signs in with it once and then uses SSO in the same browser (see the SSO guide).
+- **HTTP Basic credentials win over a session cookie** — a request with Basic Auth for another user, or with a wrong password, no longer authenticates as the user of the cookie it also carries. A reverse proxy that adds its own HTTP Basic auth and forwards the `Authorization` header must use the rpodder account's credentials, or stop forwarding the header.
+
+### Fixed
+- **Device, podcast and episode settings are kept per object** — `/api/2/settings/{username}/{scope}.json` reads `?device=`, `?podcast=` and `?episode=` as gpodder.net does, instead of keeping one set of values per scope. Values saved under these scopes before are not carried over.
+- **`/api/2/updates` returns gpodder.net's shape** — `add` holds podcast objects, `updates` the new episodes of the device's podcasts with the user's status for each, and the removed URLs come under both `remove` and `rem`.
+
 ## 2026.11.1 — 2026-11-03
 
 ### Changed

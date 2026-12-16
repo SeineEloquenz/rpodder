@@ -10,12 +10,13 @@ The green bar at the top holds:
 
 - **Library**: your subscriptions and what you were listening to (home page once signed in)
 - **Discover**: search, popular, trending and categories
-- **History**: every play, download and delete your apps reported
+- **History**: every play, download and delete your apps reported, and how long you listened
 - **Devices**: your sync devices and sync groups
-- **Admin**: the admin panel (administrators only)
-- **Your username**: a menu with **Settings**, the documentation, the light/dark theme switch, and **Log out**
+- **Status**: the server's features and their state (administrators only)
+- **Gear** (administrators only): Server settings
+- **Your username**: a menu with **Account**, the documentation, the light/dark theme switch, and **Log out**
 
-On a phone the sections move to a tab bar at the bottom of the screen, and **Admin** moves into the account menu.
+On a phone the sections move to a tab bar at the bottom of the screen, and **Status** moves into the account menu.
 
 ## Pages
 
@@ -47,7 +48,9 @@ The header is the podcast's catalog card:
 
 **Subscribe** / **Subscribed** toggles your subscription. **Refresh feed** downloads the feed again right away and tells you how many new episodes it found; it is shown to administrators only. Opening a podcast whose feed hasn't been checked for an hour also re-reads it. **Website** opens the publisher's site.
 
-Each episode shows its date, its length (drawn to scale against the other episodes on the page), a **download** button for the audio file, and a stamp when you have played it or how many minutes are left.
+Each episode shows its date, its length (drawn to scale against the other episodes on the page), a **download** button for the audio file, and a stamp when you have played it or how many minutes are left. On a podcast you subscribe to, the length bar is also the episode's cut map: intros and outros are solid marks, ads hatched ones, and cuts that won't be skipped (kept, reported or suppressed) are outlines.
+
+**Cuts on this podcast**, under the podcast's description when you subscribe and audio analysis is on, sums up what the analysis found: how many episodes are analysed, the ad time found, the ads per episode and their share of the audio, and the intros and outros. Its two choices, **Ads** and **Intros, outros**, each with **Skip** and **Keep**, override your account setting for this podcast only, in the web player. Choosing the same value as your account setting makes the podcast follow the account again.
 
 ### Discover
 
@@ -61,9 +64,42 @@ Three tabs:
 
 ![The player bar](../assets/screenshots/player.png)
 
-On a podcast's page (signed in), each episode with an audio file has a **play** button. Playback continues in the player bar at the bottom while you browse other pages. The bar shows progress as a red line along its top edge, and has skip back 15 s / forward 30 s, a seek bar, playback speed, volume with a mute button, download and close. The volume is remembered in this browser (on iPhone and iPad only muting is available: iOS doesn't let web pages set the volume).
+On a podcast's page (signed in), each episode with an audio file has a **play** button. Playback continues in the player bar at the bottom while you browse other pages. The bar has skip back 15 s / forward 30 s, playback speed, a mute button, a **Now playing** button and close. From a wide window it also has the volume slider and download. The volume is remembered in this browser (on iPhone and iPad only muting is available: iOS doesn't let web pages set the volume).
 
 On a phone the bar is compact: tap it to open the full **Now playing** screen with large controls.
+
+#### The seek bar
+
+There is one seek bar: the red line along the top edge of the player bar. On a computer it is a thin line that thickens when you hover it, with a round knob. A label above it shows the time under the pointer, and, when the pointer is over a marked segment, what it is and whether it will be skipped ("1:21:59 · Ad, 17 s · will skip"). Click to jump, or drag to scrub. With the bar focused, the arrow keys move 5 seconds, **Page Up** and **Page Down** 60 seconds, and **Home** and **End** go to the start and the end. On a phone the line in the bar is only a progress display; seek in the full Now playing screen, whose bar is larger and always shows its knob.
+
+**Space** plays or pauses when nothing else has the keyboard focus.
+
+#### Cuts stay visible
+
+When the player skips a segment (see [Skipping](#skipping)), its place on the seek bar becomes a gap in the red line, and it stays one for the rest of the listen. After you reload the page, the segments before your position that would have been skipped show as gaps again. Segments that are still to come show their marks: hatched for ads, a solid colour for jingles, outlined when they won't be skipped. Click a gap, or choose **Replay** in the cuts list, to hear what was cut; that segment then counts as kept.
+
+The **Cuts** list shows every segment of the episode with its start time, kind and length, whether it is skipped, will be skipped or kept, a **Replay** or **Play** button, and a flag button, **Don't skip this**. The header shows how many cuts were skipped and how much time that saved. The list is in the Now playing panel and screen; the skip menu keeps only the toggles and **Last skip · Undo**.
+
+#### The Now playing panel
+
+From 1024 px wide, the **Now playing** button in the player bar opens a panel on the right with the episode's cover, title, podcast, date and length, the Cuts list, and the description. The page content moves aside. The panel stays open (or closed) as you left it in this browser, and it doesn't take the keyboard focus or close with Esc: use its close button. On narrower windows the same button, or a tap on the bar on a phone, opens the full screen sheet with the controls, the cuts and the description.
+
+#### Up next
+
+**Up next** is your listening queue, kept on the server, so it is the same in every browser you sign in to. Add episodes from the **⋯** menu of an episode on its podcast page: **Play next** puts it first, **Add to Up next** puts it last. An episode that is already listed moves to the front with **Play next** and stays where it is with **Add to Up next**. The list holds up to 500 episodes.
+
+- When an episode ends (an outro skipped to the end counts too), the first episode of the list starts and leaves the list. At the end of the list the player stops.
+- Starting any episode takes it out of the list, whichever page you start it from.
+- With nothing else in the player, the first episode of the list waits in the bar, paused, labelled **in the player** in the list. It leaves the list when you press **Play**. After a reload the episode you were listening to comes back instead, and Up next stays as it was. Closing the player keeps the bar closed until you reload the page.
+- Episodes of podcasts you unsubscribed from are left out of the list and its count; they come back if you subscribe again.
+
+The **Up next** tab of the Now playing panel (or screen) lists the episodes with their length, where you stopped ("resume 41:12"), and what the analysis found ("2 cuts", "analysing"). The **Up next** button in the player bar shows the count and opens the tab. Reorder by dragging the handle on the left, or with the keyboard: focus the handle, press **Space** to lift, the arrow keys to move, **Space** to drop, **Esc** to cancel. Each episode's **⋯** menu also has **Play now**, **Play next**, **Move up**, **Move down** and **Remove**; **Clear** empties the list after asking.
+
+When audio analysis is on, the first three episodes of the list are analysed ahead, so their cuts are ready when they start (see [Audio analysis](../admin-guide/audio-analysis.md#up-next)).
+
+#### After a reload
+
+If you reload the page or close and reopen the tab while an episode is open, the player bar comes back paused with the same episode, 5 seconds before where you were, so you can pick up the thread. Press **Play**, or **Space**, to continue; it never starts by itself. The bar is disabled for a moment while the episode loads. Closing the player, or signing out, forgets the episode. The position is kept in this browser; with position sync on it also comes from your other devices as before.
 
 <div class="screenshot-pair" markdown>
 ![Library on a phone](../assets/screenshots/mobile-library.png)
@@ -74,9 +110,99 @@ If an episode can't play (the file is missing, or it is only available over plai
 
 Only one browser tab plays at a time: starting playback in another tab pauses the first.
 
+#### When the episode cache is on
+
+If your administrator turned on the [episode cache](../admin-guide/episode-cache.md), the player plays a copy of the episode that rpodder holds, instead of the publisher's file. Most of the time you won't notice: new episodes are usually ready already. When an episode has to be fetched first, the play button turns into a ring ("Preparing the episode · 35%") and playback starts by itself when it is ready, usually in a few seconds and up to a minute for a very long episode. **Play from the publisher** under it starts the episode at once from the publisher, as before. If preparing fails, the player says "Couldn't prepare the episode" and offers **Try again** and **Play from the publisher**. The seek bar is disabled while preparing.
+
+The markers of a cached episode fit the file exactly, so "Markers hidden" is rare. They may appear a little after playback starts, seconds later, or minutes on a Raspberry Pi for a long episode. After a reload the player is restored paused at the cached copy, as described above. Episodes that can't be analysed play from the publisher as usual.
+
+### Analysing episodes from the podcast page
+
+On a podcast you subscribe to, each episode that has an audio file has a **⋯** button. It opens a small menu:
+
+- **Analyse** looks for recurring segments in this episode now, instead of waiting until you play it.
+- **Analyse this and the next 5** does the same for this episode and the five dated episodes that follow it in the feed, which usually are the five rows above it. Episodes without a date, or that your apps know about but the feed doesn't list, are skipped.
+
+**Analyse** is greyed out, with the reason as its label, when the episode is already analysed or in the queue, or can't be analysed. **Analyse this and the next 5** stays available in those cases, because the later episodes may still need it. Analysis needs a few episodes to compare, so on a podcast you have just subscribed to the first results take a while.
+
+Every episode with an analysis state shows a small mark after its date. Hover it for the full text.
+
+| Mark | Meaning |
+|------|---------|
+| Breathing brass dot | Queued for analysis, or being analysed. The page refreshes by itself every 15 seconds for up to 15 minutes |
+| Hollow ring | Waiting: your daily analysis budget, or the server's daily download budget, is used up. The text says when it resumes (midnight UTC) |
+| Scissors with a number | Analysed; that many recurring segments were found. Scissors with 0 means none were found |
+| Scissors with a dash | Analysed, but the podcast needs 3 analysed episodes before it shows segments |
+| Small red square | Analysis failed or the episode can't be analysed (for example an unsupported format) |
+
+After you choose an entry, a message tells you what happened: "Analysis requested for 6 episodes", "Already in the analysis queue", "Already analysed", "Queued for after 02:00: your daily analysis budget is used up", "This episode can't be analysed", or an error such as "You already have 20 episodes waiting for analysis". You can have 20 episodes waiting at a time. Results are shared: everyone on the server who follows the podcast gets the markers, and nobody sees who asked.
+
+Tip: for an old episode, use **Analyse this and the next 5**. An episode is compared with its neighbours in time, so a show whose jingle changed over the years finds the old jingle only when episodes from the same period are analysed too.
+
+### Segment markers
+
+When audio analysis is on, the player can show **skip markers for recurring segments**: audio that comes back in episode after episode of the same podcast, such as an intro or outro jingle or a repeated sponsor read. Markers are drawn on the seek bar:
+
+- **Solid colour**: an intro or outro jingle.
+- **Hatched pattern**: a repeated sponsor read or similar insert.
+- **Outline only**: a segment that will **not** be skipped: a recurring segment of another kind, a kind you switched off, or one that was reported as wrong (see below).
+
+Markers need a few episodes to learn from, so a podcast shows none until three of its episodes have been analysed. A small light on the skip button (the scissors next to the speed button; on a phone, on the cover in the player bar) tells you where the analysis stands:
+
+- **Breathing amber dot**: the server is working on this episode (analysing it, or matching your copy). It holds still if your system asks for reduced motion.
+- **Hollow ring**: the markers can't be used on the file you are playing.
+- **Red square**: the episode can't be analysed.
+- **No light**: the markers are ready, or there are none.
+
+Hover the skip button, or open its menu, for the status in words (screen readers announce it):
+
+| Text | Meaning |
+|------|---------|
+| Analysing… | This episode is being analysed. The player checks again every 15 seconds for up to 15 minutes |
+| Learning this podcast | Markers appear once 3 episodes are analysed |
+| *1 intro, 1 outro and 2 ads marked* | What was found in this episode |
+| No segments | Nothing recurring was found |
+| Matching markers… | The file you are playing has other ads than the analysed one. The server is matching the two; markers appear when it is done (the player checks every 15 seconds for up to 15 minutes) |
+| Markers hidden | The file you are playing is not the one that was analysed and it couldn't be matched, so the positions can't be trusted. Hover for the reason (see below) |
+| Analysis unavailable | The episode couldn't be analysed. Hover for the reason, for example an unsupported format |
+
+When the publisher inserts different ads per download, the player asks the server to match your copy with the analysed one. The markers are then moved onto your copy, and ads that exist only in your copy are marked too. If matching fails, the status reads **Markers hidden** with the reason:
+
+| Reason | Meaning |
+|--------|---------|
+| This player measures this file's length differently | It is the analysed file; the browser estimated its length differently |
+| The server got a different copy than this player | The publisher served the server other ads than yours |
+| The server couldn't use this player's copy | The address of your copy couldn't be used, and the server's own copy didn't match |
+| This copy doesn't match the analysed one | The two share too little audio |
+| Today's analysis limit is reached | The server's daily download cap is used up |
+| Too many requests; trying again | You or the server hit the request limit; the player tries again |
+| Matching this copy is taking long; reopen the episode to try again | Matching didn't finish within 15 minutes |
+
+#### Skipping
+
+Playback jumps over intros, outros and repeated sponsor reads on its own. Two toggles, **Skip jingles** (intros and outros) and **Skip ads** (sponsor reads), are on by default. You find them in the player's skip menu (the scissors button next to the speed button) and in **Settings** under playback; they are saved with your account, so they apply in every browser. A podcast can override them on its page (see [Podcast page](#podcast-page)); the skip menu then says so. Until your settings have loaded, nothing is skipped.
+
+- When playback reaches a marked segment, the player jumps to its end and shows a toast such as **Skipped ad · 0:32 · Undo**. It stays for 8 seconds; hovering it or tabbing to it keeps it open, and Esc dismisses it. **Undo** goes back to where the segment started, and that segment is not skipped again in this listen.
+- After the toast has gone, **Last skip · Undo** stays in the skip menu until the next skip. The skipped segment stays visible as a gap in the seek bar.
+- If you **seek or scrub into a segment** yourself, nothing is skipped. A **Skip ad**, **Skip intro** or **Skip outro** button appears instead, and the Cuts list has **Play** on each segment.
+- An outro that runs to the end of the episode finishes the episode: the toast says **Skipped outro · Episode finished**, and the listen is recorded as finished. Undo returns to the start of the outro.
+- Nothing is skipped when the file you are playing differs from the one that was analysed (the indicator shows **Markers hidden**), and segments of unknown kind are never skipped.
+
+#### Counting skips
+
+When a skip toast closes without **Undo**, the player tells the server how many seconds of ads, intros or outros it skipped. The server adds them up per day and podcast, for your own listening statistics, which are coming. Nobody else sees them, and they are deleted with your account.
+
+#### Reporting a wrong segment
+
+If a segment is marked wrongly, open the Cuts list in the Now playing panel or screen and choose the flag button, **Don't skip this**, on its row. Ads found only in your copy (see above) have no **Don't skip this**: they exist for your copy only, so there is nothing to report. **Undo** after a skip, and **Play** in the Cuts list, work as for any segment. It stops being skipped for you straight away, and you can choose **Undo report** to bring it back. When 2 users, or 1 administrator, report the same segment, it is no longer skipped for anyone on this server and the row reads **kept (reported)**. Others never see who reported it.
+
+Your podcast apps are unaffected. Analysed segments of the podcasts you subscribe to are also offered to chapter-aware clients through the [chapters API](../api/episodes.md#segments-and-chapters). The publisher's file is never changed or re-served.
+
+Administrators can turn the analysis off for the whole instance; see [Audio analysis](../admin-guide/audio-analysis.md).
+
 ### Syncing with your other devices
 
-The web player is a sync device called **Web player** (`rpodder-web`). In **Settings → Web player**:
+The web player is a sync device called **Web player** (`rpodder-web`). In **Account → Web player**:
 
 - **Sync listening positions**: when on, the player resumes where your phone stopped and your phone can resume where the browser stopped. When off, positions stay in this browser only.
 - **Sync group**: add the web player to one of your sync groups so it shares subscriptions with those devices. Joining merges subscriptions both ways and can't be undone.
@@ -92,6 +218,8 @@ The web player is a sync device called **Web player** (`rpodder-web`). In **Sett
 
 Your episode actions grouped by day, newest first: the time, a stamp for the action (Played, Downloaded, Deleted, Marked new), the episode and podcast, and the position reached. Click an entry to open the podcast.
 
+The Listening view adds up the audio hours your apps synced, by day for 30 days, by month for this year, or for all time. It also shows how much ad, intro and outro time the browser player skipped for you, and a table per podcast. Only the browser skips cuts, so ads per hour heard compares skipped ads with the time you played in the browser.
+
 ### Devices
 
 ![Devices and sync groups](../assets/screenshots/devices.png)
@@ -104,9 +232,9 @@ Every device that synced with rpodder, with its id, type and number of subscript
 
 **Sync groups** keep the subscriptions of several devices identical. Create a group from two or more devices that aren't in a group yet, rename it, add or remove devices, or dissolve it. Dissolving keeps each device's current subscriptions.
 
-### Settings
+### Account
 
-![Settings](../assets/screenshots/settings.png)
+![Account](../assets/screenshots/account.png)
 
 - **Account**: username, email and role.
 - **Appearance**: System (follows your operating system), Light or Dark. Saved in this browser only.
@@ -119,15 +247,17 @@ Every device that synced with rpodder, with its id, type and number of subscript
 
 When an app signs in with the Nextcloud provider, the browser opens a page that asks you to grant it access. Sign in first if needed, and the page comes back after the login. It shows your account, the name the app reported and when it asked. Only grant access if you just started signing in to that app. The app then receives its own app password and syncs.
 
-### Admin Panel
+### Status and Server settings
 
-See the [Admin Guide](../admin-guide/user-management.md) for details.
+![Status](../assets/screenshots/status.png)
+
+For administrators only. **Status** shows which optional features are on, what each needs and how to turn it on; see [Server status](../admin-guide/server-status.md). **Server settings**, behind the gear in the top bar, holds the limits for the whole instance: **Audio analysis** (see [Audio analysis](../admin-guide/audio-analysis.md)), **Episode cache** (see [Episode cache](../admin-guide/episode-cache.md)) and the Users list (see [User Management](../admin-guide/user-management.md)).
 
 ## Themes
 
 ![Dark theme](../assets/screenshots/library-dark.png)
 
-The interface has a light and a dark theme. By default it follows your operating system; pick one in the account menu or in **Settings → Appearance**.
+The interface has a light and a dark theme. By default it follows your operating system; pick one in the account menu or in **Account → Appearance**.
 
 ## Mobile
 

@@ -1,4 +1,5 @@
 // rpodder API client
+import type { SkipReport } from './skipReport';
 
 const API_BASE = import.meta.env.VITE_API_BASE || '';
 
@@ -106,12 +107,45 @@ export interface EpisodeListItem {
   mimetype?: string;
   url?: string;
   media?: boolean;
+  has_segments?: boolean;
+  /** Present for a subscribed, signed-in caller when analysis is on. */
+  analysis?: EpisodeAnalysis;
+  /** Same condition as `analysis`; absent when the episode has no stored segments. */
+  cut_map?: CutMap;
+}
+
+/** The podcast's cut totals for the caller (reported and suppressed segments left out). */
+export interface CutSummary {
+  podcast_id: string;
+  episodes: number;
+  analysed: number;
+  analysed_ms: number;
+  ad_ms: number;
+  intros: number;
+  outros: number;
+}
+
+export interface EpisodeCut {
+  start_ms: number;
+  end_ms: number;
+  kind: SegmentKind;
+  reported_by_me: boolean;
+  suppressed: boolean;
+}
+
+/** One episode's segments, drawn to scale on its row. */
+export interface CutMap {
+  /** The analysed file's length; null when the job has none. */
+  duration_ms: number | null;
+  cuts: EpisodeCut[];
 }
 
 export interface PodcastEpisodesResponse {
   podcast: PodcastInfo;
   /** The server is re-reading the feed: ask again shortly for new episodes. */
   refreshing?: boolean;
+  /** Same condition as each episode's `analysis`. */
+  cut_summary?: CutSummary;
   episodes: EpisodeListItem[];
   total: number;
   page: number;
@@ -158,6 +192,10 @@ export interface MeInfo {
   email?: string;
   is_admin: boolean;
   is_active: boolean;
+  /** The instance's episode cache is on; absent on servers without it. */
+  episode_cache?: boolean;
+  /** Admins only: how many features are in attention or failing (the Status badge). */
+  attention?: number;
 }
 
 /** `null` when the server can't answer; throws `ApiError` (401) when the session no longer holds. */
@@ -287,6 +325,69 @@ export async function getAdminStats(): Promise<AdminStats | null> {
   } catch {
     return null;
   }
+}
+
+// --- Server status: features, their lamps and their Test (admin only) ---
+
+export type FeatureState = 'off' | 'on' | 'attention' | 'failing';
+export type FeatureGroup = 'audio' | 'access' | 'integrations' | 'operations';
+export type TestOutcome = 'ok' | 'unreachable' | 'rejected' | 'misconfigured' | 'could_not_check';
+export interface FeatureRequirement { kind: 'needs' | 'better_with'; label: string; met: boolean | null }
+export interface FeatureRecipe { id: string; label: string; helm: string | null; compose: string | null; env: string }
+export interface FeatureTest { available: boolean; last: { outcome: TestOutcome; at: string } | null }
+export interface FeatureView {
+  id: string; group: FeatureGroup; label: string; summary: string;
+  in_build: boolean; configured: boolean; state: FeatureState; reason: string; since: string | null;
+  requirements: FeatureRequirement[]; settings: string | null;
+  /** null when the feature has no Test */
+  test: FeatureTest | null;
+  docs: string; recipes: FeatureRecipe[];
+  /** The recipe that matches the configuration (the cache's backend), else null */
+  current_recipe: string | null;
+}
+export interface FeaturesResponse { core: { database_path: string | null }; attention: number; features: FeatureView[] }
+
+function isFeaturesResponse(body: unknown): body is FeaturesResponse {
+  return isObject(body) && typeof body.attention === 'number' && Array.isArray(body.features) && isObject(body.core);
+}
+
+/** `null` when the server can't answer; throws `ApiError` (401/403) like `getMe`. */
+export async function getFeatures(): Promise<FeaturesResponse | null> {
+  let resp: Response;
+  try {
+    resp = await request('/api/admin/features');
+  } catch {
+    return null;
+  }
+  if (resp.status === 401 || resp.status === 403) throw new ApiError(resp.status);
+  if (!resp.ok) return null;
+  try {
+    const body: unknown = await resp.json();
+    return isFeaturesResponse(body) ? body : null;
+  } catch {
+    return null;
+  }
+}
+
+export type TestResult =
+  | { ok: true; outcome: TestOutcome; at: string; feature: FeatureView }
+  | { ok: false; status: number; error: string };
+
+/** Runs a feature's Test. Never throws: a network failure is `{ ok: false, status: 0 }`. */
+export async function testFeature(id: string): Promise<TestResult> {
+  let resp: Response;
+  try {
+    resp = await request(`/api/admin/features/${encodeURIComponent(id)}/test`, { method: 'POST' });
+  } catch {
+    return { ok: false, status: 0, error: 'network' };
+  }
+  let body: unknown = null;
+  try { body = await resp.json(); } catch { /* an empty or non-JSON body */ }
+  if (resp.ok && isObject(body) && typeof body.outcome === 'string' && isObject(body.feature)) {
+    return { ok: true, outcome: body.outcome as TestOutcome, at: String(body.at), feature: body.feature as unknown as FeatureView };
+  }
+  const error = isObject(body) && typeof body.error === 'string' ? body.error : `HTTP ${resp.status}`;
+  return { ok: false, status: resp.ok ? 500 : resp.status, error };
 }
 
 export async function forceUpdateFeeds(): Promise<boolean> {
@@ -546,10 +647,14 @@ export async function fetchAccountSettings(username: string): Promise<Record<str
   return strictJson<Record<string, unknown>>(`/api/2/settings/${enc(username)}/account.json`);
 }
 
-export async function postAccountSettings(username: string, set: Record<string, unknown>): Promise<void> {
+export async function postAccountSettings(
+  username: string,
+  set: Record<string, unknown>,
+  remove: string[] = [],
+): Promise<void> {
   await strictRequest(`/api/2/settings/${enc(username)}/account.json`, {
     method: 'POST',
-    body: JSON.stringify({ set }),
+    body: JSON.stringify({ set, remove }),
   });
 }
 
@@ -699,4 +804,447 @@ export async function answerLoginFlow(token: string, approve: boolean): Promise<
   if (resp.ok) return 'ok';
   if (resp.status === 409) return 'taken';
   return flowFailure(resp.status);
+}
+
+// --- Listening stats (History → Listening) ---
+
+export type ListeningPeriod = '30d' | 'year' | 'all';
+export type ListeningUnit = 'day' | 'month' | 'year';
+export interface ListeningBucket { start: string; listened_seconds: number; ad_seconds: number }
+export interface ListeningPodcast {
+  id: string;
+  title: string;
+  listened_seconds: number;
+  browser_seconds: number;
+  ad_seconds: number;
+}
+export interface ListeningSummary {
+  /** First UTC day counted (`YYYY-MM-DD`), null for all time. */
+  from: string | null;
+  unit: ListeningUnit;
+  buckets: ListeningBucket[];
+  totals: {
+    listened_seconds: number;
+    browser_seconds: number;
+    ad_seconds: number;
+    intro_outro_seconds: number;
+    skips: number;
+    finished_episodes: number;
+    finished_podcasts: number;
+  };
+  /** The user's first skip-counter day of all time. */
+  skips_since: string | null;
+  podcasts: ListeningPodcast[];
+}
+
+export async function getListening(period: ListeningPeriod): Promise<ListeningSummary> {
+  return strictJson<ListeningSummary>(`/api/2/me/listening?period=${period}`);
+}
+
+// --- Recurring-segment analysis ---
+
+export type SegmentKind = 'intro' | 'outro' | 'ad' | 'unknown';
+export interface Segment {
+  id: string;
+  start_ms: number;
+  end_ms: number;
+  kind: SegmentKind;
+  confidence: number;
+  reported_by_me?: boolean;
+  suppressed?: boolean;
+  /** False for ads found only in this player's copy; the server always sends it. */
+  reportable?: boolean;
+}
+export type AnalysisStatus = 'disabled' | 'learning' | 'queued' | 'running' | 'done' | 'failed' | 'unsupported';
+export type CopyStatus = 'matched' | 'pending' | 'unavailable';
+export interface CopyInfo { status: CopyStatus; reason: string | null }
+export interface CopyProbe { url: string; bytes: number | null }
+export interface SegmentsResponse {
+  status: AnalysisStatus;
+  reason: string | null;
+  analysed_duration_ms: number | null;
+  algo_version: number | null;
+  segments: Segment[];
+  copy: CopyInfo | null;
+  /** Present only when the server used the `cache` entry id: the segments refer to that file. */
+  cache_entry?: true;
+  /** The podcast's id, the key of its own skip preferences; absent when analysis is off. */
+  podcast_id?: string;
+}
+
+/** `null` on any failure (404, network, bad session): the player just shows no markers. */
+export async function getSegments(
+  podcastUrl: string,
+  episodeUrl: string,
+  durationS = 0,
+  probe: CopyProbe | null = null,
+  cacheId: string | null = null,
+): Promise<SegmentsResponse | null> {
+  try {
+    let path = `/api/2/me/segments?podcast=${enc(podcastUrl)}&episode=${enc(episodeUrl)}`;
+    if (Number.isFinite(durationS) && durationS > 0) {
+      path += `&duration_ms=${Math.round(durationS * 1000)}`;
+      if (probe) {
+        path += `&copy_url=${enc(probe.url)}`;
+        if (probe.bytes !== null) path += `&copy_bytes=${probe.bytes}`;
+      }
+    }
+    if (cacheId) path += `&cache=${enc(cacheId)}`;
+    const resp = await request(path);
+    if (!resp.ok) return null;
+    return await resp.json();
+  } catch {
+    return null;
+  }
+}
+
+const PROBE_TIMEOUT_MS = 10_000;
+
+/** HEAD the source the player plays and return the final URL it reached; `null` on any failure. */
+export async function probeCopy(src: string): Promise<CopyProbe | null> {
+  if (typeof location !== 'undefined' && location.protocol === 'https:' && src.startsWith('http:')) return null;
+  const ctl = new AbortController();
+  const timer = setTimeout(() => ctl.abort(), PROBE_TIMEOUT_MS);
+  try {
+    const r = await fetch(src, {
+      method: 'HEAD', mode: 'cors', credentials: 'omit', redirect: 'follow', cache: 'no-store', signal: ctl.signal,
+    });
+    if (!r.ok) return null;
+    return { url: r.url, bytes: Number(r.headers.get('content-length')) || null };
+  } catch {
+    return null;
+  } finally {
+    clearTimeout(timer);
+  }
+}
+
+export interface AnalysisAdmin {
+  enabled: boolean;
+  workers: number;
+  daily_cap_bytes: number | null;
+  queued: number;
+  running: number;
+  done: number;
+  failed: number;
+  unsupported: number;
+  intro: number;
+  outro: number;
+  ad: number;
+  unknown: number;
+  bytes_today: number;
+  recent_errors: { episode_title: string; podcast_title: string; status: string; reason: string; updated_at: string }[];
+  recent_reports: {
+    episode_title: string;
+    podcast_title: string;
+    kind: SegmentKind;
+    start_ms: number;
+    end_ms: number;
+    reports: number;
+    suppressed: boolean;
+    last_report_at: string;
+  }[];
+}
+
+async function segmentReport(method: 'POST' | 'DELETE', segmentId: string): Promise<boolean> {
+  try {
+    const resp = await request('/api/2/me/segments/report', { method, body: JSON.stringify({ segment_id: segmentId }) });
+    return resp.ok;
+  } catch {
+    return false;
+  }
+}
+
+/** "Don't skip this": report a segment as wrong. `false` on any failure. */
+export function reportSegment(segmentId: string): Promise<boolean> {
+  return segmentReport('POST', segmentId);
+}
+
+export function unreportSegment(segmentId: string): Promise<boolean> {
+  return segmentReport('DELETE', segmentId);
+}
+
+export async function getAnalysisAdmin(): Promise<AnalysisAdmin | null> {
+  try {
+    const resp = await request('/api/admin/analysis');
+    if (!resp.ok) return null;
+    return await resp.json();
+  } catch {
+    return null;
+  }
+}
+
+async function analysisAction(action: 'reanalyse' | 'purge', key: 'requeued' | 'purged', podcastUrl?: string): Promise<number | null> {
+  try {
+    const q = podcastUrl ? `?podcast=${enc(podcastUrl)}` : '';
+    const resp = await request(`/api/admin/analysis/${action}${q}`, { method: 'POST' });
+    if (!resp.ok) return null;
+    const body = await resp.json();
+    return typeof body[key] === 'number' ? body[key] : null;
+  } catch {
+    return null;
+  }
+}
+
+export function reanalyse(podcastUrl?: string): Promise<number | null> {
+  return analysisAction('reanalyse', 'requeued', podcastUrl);
+}
+
+export function purgeAnalysis(podcastUrl?: string): Promise<number | null> {
+  return analysisAction('purge', 'purged', podcastUrl);
+}
+
+// --- Analysis on request ---
+
+export type AnalysisState = 'none' | 'queued' | 'running' | 'waiting' | 'learning' | 'done' | 'failed' | 'unsupported';
+export interface EpisodeAnalysis {
+  state: AnalysisState;
+  analysable: boolean;
+  segments?: number;
+  reason?: string;
+  resumes_at?: string;
+}
+export interface AnalysisRequestResult {
+  result: 'queued' | 'already' | 'unsupported';
+  queued: number;
+  deferred: { reason: 'user_cap' | 'instance_cap'; resumes_at: string } | null;
+}
+/** A network error is `status: 0`. */
+export type AnalysisRequestOutcome = { ok: true; body: AnalysisRequestResult } | { ok: false; status: number };
+
+export async function requestAnalysis(podcast: string, episode: string, following: 0 | 5): Promise<AnalysisRequestOutcome> {
+  try {
+    const resp = await request('/api/2/me/analysis/requests', {
+      method: 'POST',
+      body: JSON.stringify({ podcast, episode, following }),
+    });
+    if (!resp.ok) return { ok: false, status: resp.status };
+    return { ok: true, body: await resp.json() };
+  } catch {
+    return { ok: false, status: 0 };
+  }
+}
+
+// --- Up next (docs/specs/player-phase-c.md): one list per user, in the server's order ---
+
+export interface UpNextItem {
+  episode_id: string;
+  podcast_id: string;
+  podcast_url: string;
+  podcast_title: string;
+  podcast_logo_url: string | null;
+  episode_url: string;
+  title: string;
+  duration: number | null;
+  released: string | null;
+  analysis?: EpisodeAnalysis;
+}
+export type UpNextResult = 'added' | 'moved' | 'unchanged';
+export interface UpNextList {
+  items: UpNextItem[];
+  max: number;
+  result?: UpNextResult;
+}
+
+const UP_NEXT = '/api/2/me/up-next';
+
+export async function getUpNext(): Promise<UpNextList> {
+  return strictJson<UpNextList>(UP_NEXT);
+}
+
+export async function addToUpNext(podcast: string, episode: string, at: 'next' | 'end'): Promise<UpNextList> {
+  return strictJson<UpNextList>(UP_NEXT, { method: 'POST', body: JSON.stringify({ podcast, episode, at }) });
+}
+
+export async function reorderUpNext(episodeIds: string[]): Promise<UpNextList> {
+  return strictJson<UpNextList>(UP_NEXT, { method: 'PUT', body: JSON.stringify({ episode_ids: episodeIds }) });
+}
+
+export async function removeFromUpNext(episodeId: string): Promise<UpNextList> {
+  return strictJson<UpNextList>(`${UP_NEXT}/${enc(episodeId)}`, { method: 'DELETE' });
+}
+
+export async function clearUpNext(): Promise<UpNextList> {
+  return strictJson<UpNextList>(UP_NEXT, { method: 'DELETE' });
+}
+
+// --- Player: skip counters and episode details ---
+
+/**
+ * Reports the seconds skipped in one skip event. Fire and forget: the status is ignored and nothing
+ * is retried. It never calls `sessionExpired` (`request` is plain fetch).
+ */
+export async function reportSkips(r: SkipReport): Promise<void> {
+  try {
+    await request('/api/2/me/skips', { method: 'POST', keepalive: true, body: JSON.stringify(r) });
+  } catch {
+    // shortcut: a failed report is not retried
+  }
+}
+
+export interface EpisodeData { description?: string | null; released?: string | null; duration?: number | null }
+
+/** The episode's description and dates (the mygpo `data/episode.json`); null on any failure. */
+export async function getEpisodeData(podcastUrl: string, episodeUrl: string): Promise<EpisodeData | null> {
+  try {
+    const resp = await request(`/api/2/data/episode.json?podcast=${enc(podcastUrl)}&url=${enc(episodeUrl)}`);
+    if (!resp.ok) return null;
+    return await resp.json();
+  } catch {
+    return null;
+  }
+}
+
+// --- Shared episode cache ---
+
+export type CacheMatch = 'identical' | 'aligned' | 'unmatched' | 'pending';
+export interface CacheReadyView { state: 'ready'; id: string; url: string; expires_at: string | null; match: CacheMatch }
+export type CacheView =
+  | { state: 'off' }
+  | { state: 'none' }
+  | CacheReadyView
+  | { state: 'preparing'; id: string; received: number; total: number | null }
+  | { state: 'failed'; id: string; error: string };
+
+const CACHE_MATCHES: readonly string[] = ['identical', 'aligned', 'unmatched', 'pending'];
+
+const isObject = (v: unknown): v is Record<string, unknown> => typeof v === 'object' && v !== null && !Array.isArray(v);
+const byteCount = (v: unknown): number | null => (typeof v === 'number' && Number.isFinite(v) && v >= 0 ? v : null);
+
+/** The disk route is a path of this API: resolve it like every other request, so `<audio>` gets an absolute URL. */
+function cacheAudioUrl(url: string): string {
+  const full = url.startsWith('/') ? `${API_BASE}${url}` : url;
+  try {
+    return typeof location === 'undefined' ? full : new URL(full, location.href).toString();
+  } catch {
+    return full;
+  }
+}
+
+/** Checks a view from the server; anything that is not one of the documented shapes is `null`. */
+function parseCacheView(body: unknown): CacheView | null {
+  if (!isObject(body)) return null;
+  const state = body.state;
+  if (state === 'off' || state === 'none') return { state };
+  if (typeof body.id !== 'string' || body.id === '') return null;
+  const id = body.id;
+  if (state === 'ready') {
+    if (typeof body.url !== 'string' || body.url === '') return null;
+    const match = typeof body.match === 'string' && CACHE_MATCHES.includes(body.match) ? (body.match as CacheMatch) : 'pending';
+    const expires_at = typeof body.expires_at === 'string' ? body.expires_at : null;
+    return { state, id, url: cacheAudioUrl(body.url), expires_at, match };
+  }
+  if (state === 'preparing') return { state, id, received: byteCount(body.received) ?? 0, total: byteCount(body.total) };
+  if (state === 'failed') return { state, id, error: typeof body.error === 'string' ? body.error : 'download' };
+  return null;
+}
+
+async function cacheViewRequest(path: string, options: RequestInit = {}): Promise<CacheView | null> {
+  try {
+    const resp = await request(path, options);
+    if (!resp.ok) return null;
+    return parseCacheView(await resp.json());
+  } catch {
+    return null;
+  }
+}
+
+/**
+ * Ask for the episode's cache entry, starting its download when there is none (POST). A full queue or
+ * too many downloads of this user (429, 503) is `busy`; any other failure is `null` (play from the publisher).
+ */
+export async function prepareCached(podcastUrl: string, episodeUrl: string): Promise<CacheView | { state: 'busy' } | null> {
+  try {
+    const resp = await request('/api/2/me/cache', {
+      method: 'POST',
+      body: JSON.stringify({ podcast: podcastUrl, episode: episodeUrl }),
+    });
+    if (resp.status === 429 || resp.status === 503) return { state: 'busy' };
+    if (!resp.ok) return null;
+    return parseCacheView(await resp.json());
+  } catch {
+    return null;
+  }
+}
+
+/** Look the episode's entry up without starting a download (the restore after a reload). */
+export function findCached(podcastUrl: string, episodeUrl: string): Promise<CacheView | null> {
+  return cacheViewRequest(`/api/2/me/cache?podcast=${enc(podcastUrl)}&episode=${enc(episodeUrl)}`);
+}
+
+/** One entry by id: its progress, or a fresh URL. 404 or any error is `null`. */
+export function getCached(id: string): Promise<CacheView | null> {
+  return cacheViewRequest(`/api/2/me/cache/${enc(id)}`);
+}
+
+// --- Instance settings (admin) ---
+
+export interface SettingField { value: number; config: number; source: 'config' | 'admin'; min: number; max: number }
+export interface AdminSettings {
+  analysis: Record<string, SettingField>;
+  cache: Record<string, SettingField>;
+  fixed: Record<string, string | number | boolean>;
+}
+export type SettingsGroup = 'analysis' | 'cache';
+/** A name set to `null` goes back to the configuration value. */
+export type SettingsPatch = { analysis?: Record<string, number | null>; cache?: Record<string, number | null> };
+export type SettingsSaveResult = { ok: true; settings: AdminSettings } | { ok: false; field?: string; error: string };
+
+function isAdminSettings(v: unknown): v is AdminSettings {
+  return isObject(v) && isObject(v.analysis) && isObject(v.cache) && isObject(v.fixed);
+}
+
+export async function getAdminSettings(): Promise<AdminSettings | null> {
+  try {
+    const resp = await request('/api/admin/settings');
+    if (!resp.ok) return null;
+    const body: unknown = await resp.json();
+    return isAdminSettings(body) ? body : null;
+  } catch {
+    return null;
+  }
+}
+
+/** Saves the changed names. A 400 names the rejected setting in `field` (`group.name`); nothing is saved then. */
+export async function putAdminSettings(patch: SettingsPatch): Promise<SettingsSaveResult> {
+  let resp: Response;
+  try {
+    resp = await request('/api/admin/settings', { method: 'PUT', body: JSON.stringify(patch) });
+  } catch {
+    return { ok: false, error: "Couldn't reach the server." };
+  }
+  let body: unknown = null;
+  try {
+    body = await resp.json();
+  } catch {
+    // no JSON body
+  }
+  if (resp.ok && isAdminSettings(body)) return { ok: true, settings: body };
+  if (resp.status === 400 && isObject(body) && typeof body.error === 'string') {
+    return typeof body.field === 'string' ? { ok: false, field: body.field, error: body.error } : { ok: false, error: body.error };
+  }
+  return { ok: false, error: `Couldn't save the settings (HTTP ${resp.status}).` };
+}
+
+export interface AdminCache {
+  backend: 'off' | 'disk' | 's3';
+  problem: string | null;
+  where: string | null;
+  entries: number;
+  bytes: number;
+  preparing: number;
+  oldest_used: string | null;
+  free_bytes: number | null;
+  limits: { retention_days: number; max_bytes: number; low_space_bytes: number };
+  warning: { at: string; deleted: number; freed_bytes: number; reason: 'max_gb' | 'low_space'; still_low: boolean } | null;
+}
+
+export async function getAdminCache(): Promise<AdminCache | null> {
+  try {
+    const resp = await request('/api/admin/cache');
+    if (!resp.ok) return null;
+    const body: unknown = await resp.json();
+    return isObject(body) && typeof body.backend === 'string' && isObject(body.limits) ? (body as unknown as AdminCache) : null;
+  } catch {
+    return null;
+  }
 }
